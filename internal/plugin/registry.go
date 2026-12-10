@@ -55,6 +55,7 @@ type serviceRecord struct {
 type pluginEntry struct {
 	def             PluginDef
 	state           State
+	activating      bool
 	errMsg          string
 	degradedReason  string
 	consecutiveErrs int
@@ -545,6 +546,7 @@ func (r *Registry) activateEntry(ctx context.Context, e *pluginEntry) bool {
 	}
 
 	sc := newScope(id, r)
+	r.setActivating(id, true)
 	var activateErr error
 	func() {
 		defer func() {
@@ -552,17 +554,15 @@ func (r *Registry) activateEntry(ctx context.Context, e *pluginEntry) bool {
 				activateErr = fmt.Errorf("panic during activation: %v", rec)
 			}
 		}()
-		// Auto-register declarative L1 contributions from manifest.
 		r.registerManifestContributions(sc, e.def.Manifest)
 		if e.def.Activate != nil {
 			activateErr = e.def.Activate(ctx, sc)
 		}
 	}()
-
 	if activateErr != nil {
-		// Roll back everything registered so far in LIFO order (§4.1).
 		sc.Dispose()
 		r.mu.Lock()
+		e.activating = false
 		e.state = StateFailed
 		e.errMsg = activateErr.Error()
 		e.scope = nil
@@ -571,8 +571,8 @@ func (r *Registry) activateEntry(ctx context.Context, e *pluginEntry) bool {
 		r.logf("plugin", "%s activation failed (rolled back): %v", id, activateErr)
 		return false
 	}
-
 	r.mu.Lock()
+	e.activating = false
 	e.scope = sc
 	e.state = StateActive
 	e.errMsg = ""

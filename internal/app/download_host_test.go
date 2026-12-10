@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -327,28 +328,22 @@ func TestCustomMirrorPinnedLocalhostRedirectRejectedBeforeDNS(t *testing.T) {
 		u, _ := url.Parse(raw)
 		return &http.Request{URL: u}
 	}
-	if err := customLocal.CheckRedirect(req("http://localhost:8080/other"), []*http.Request{req("http://localhost:8080/start")}); err == nil {
-		t.Fatal("custom mirror redirect to pinned localhost endpoint must be rejected")
+	err := customLocal.CheckRedirect(req("http://localhost:8080/other"), []*http.Request{req("http://localhost:8080/start")})
+	if err == nil || !strings.Contains(err.Error(), "pinned loopback custom mirror") {
+		t.Fatalf("err = %v, want pinned loopback custom mirror rejection before DNS lookup", err)
 	}
 }
 
 func TestRequestHostConfirmDoesNotInvokeInUseProbe(t *testing.T) {
 	e := newDownloadTestEnv(t)
-	var startMu sync.Mutex
+	var probeCalls atomic.Int32
 	e.h.Registry.SetInUseChecker(func(string) (bool, string, error) {
-		startMu.Lock()
-		startMu.Unlock()
+		probeCalls.Add(1)
 		return false, "", nil
 	})
 	e.app.confirmEmit = func(p ConfirmPrompt) {
 		go func() { _ = e.app.ResolveConfirmRequest(p.ID, false, 0, false) }()
 	}
-
-	// Hold startMu to simulate a Sidecar handshake synchronously triggering a
-	// custom mirror confirmation dialog: requestHostConfirm must use AuthSnapshot
-	// and never call Registry.Info / inUseChecker.
-	startMu.Lock()
-	defer startMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -358,10 +353,13 @@ func TestRequestHostConfirmDoesNotInvokeInUseProbe(t *testing.T) {
 		Title:  "Confirm",
 	})
 	if err != nil {
-		t.Fatalf("requestHostConfirm failed under startMu: %v", err)
+		t.Fatalf("requestHostConfirm failed: %v", err)
 	}
 	if res.Approved {
 		t.Fatal("expected declined confirmation")
+	}
+	if got := probeCalls.Load(); got != 0 {
+		t.Fatalf("requestHostConfirm triggered inUseChecker %d time(s); must use AuthSnapshot", got)
 	}
 }
 

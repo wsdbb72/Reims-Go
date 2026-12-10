@@ -335,4 +335,69 @@ func TestOnStartupHandshakeHostAuditAllowedBeforeStateActive(t *testing.T) {
 	if err := broker.AllowStartupOrActive("vendor.unapproved", "host/audit"); err == nil {
 		t.Fatal("unapproved plugin was allowed to call host/audit")
 	}
+
+	// Also verify dependency recovery: a plugin waiting in StatePending must be
+	// rejected while pending, then allowed during Activate once its dependency becomes ready.
+	var sawPendingDuringActivate bool
+	if err := reg.Register(PluginDef{
+		Manifest: Manifest{
+			ID:       "vendor.dependent",
+			Version:  "1.0.0",
+			Name:     LocalizedText{EnUS: "Dependent"},
+			Requires: []ServiceRequirement{{Service: "vendor.dep.svc"}},
+		},
+		Source:  SourceBuiltin,
+		Desired: true,
+		Activate: func(ctx context.Context, _ *Scope) error {
+			if reg.StateOf("vendor.dependent") == StatePending {
+				sawPendingDuringActivate = true
+			}
+			hostRead, pluginWrite := net.Pipe()
+			pluginRead, hostWrite := net.Pipe()
+			hostConn := sidecarproc.NewRPCConn(hostRead, hostWrite)
+			pluginConn := sidecarproc.NewRPCConn(pluginRead, pluginWrite)
+			defer hostConn.Close()
+			defer pluginConn.Close()
+
+			depSup := NewSidecarSupervisor(SidecarOptions{PluginID: "vendor.dependent", Broker: broker, Registry: reg})
+			depSup.registerReverseHostAPI(hostConn)
+
+			var out pluginproto.OKResult
+			return pluginConn.Call(ctx, "host/audit", pluginproto.AuditParams{Message: "pending-recovery-init"}, &out)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Reconcile(context.Background())
+	if st := reg.StateOf("vendor.dependent"); st != StatePending {
+		t.Fatalf("dependent initial state = %s, want pending", st)
+	}
+	if err := broker.AllowStartupOrActive("vendor.dependent", "host/audit"); err == nil {
+		t.Fatal("pending (not activating) plugin was allowed to call host/audit")
+	}
+
+	// Now provide the missing dependency and reconcile: activation runs from StatePending.
+	if err := reg.Register(PluginDef{
+		Manifest: Manifest{
+			ID:       "vendor.provider",
+			Version:  "1.0.0",
+			Name:     LocalizedText{EnUS: "Provider"},
+			Provides: []ServiceProvision{{Service: "vendor.dep.svc", Version: "1.0.0"}},
+		},
+		Source:  SourceBuiltin,
+		Desired: true,
+		Activate: func(_ context.Context, sc *Scope) error {
+			sc.Provide("vendor.dep.svc", "1.0.0", struct{}{})
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Reconcile(context.Background())
+	if !sawPendingDuringActivate {
+		t.Fatal("expected dependent plugin to enter Activate from StatePending")
+	}
+	if st := reg.StateOf("vendor.dependent"); st != StateActive {
+		t.Fatalf("dependent state after dependency recovery = %s, want active", st)
+	}
 }
