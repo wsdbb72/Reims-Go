@@ -335,6 +335,7 @@ func looksLikeInlineScript(body string) bool {
 		hasPowerShell    bool
 		hasShellFn       bool
 		hasShellCtrl     bool
+		hasShellClose    bool
 		sawFirstCodeLine bool
 	)
 	for i, line := range nonEmpty {
@@ -362,6 +363,9 @@ func looksLikeInlineScript(body string) bool {
 		if isShellControlLine(line, nextLine) {
 			hasShellCtrl = true
 		}
+		if line == "done" || line == "fi" || line == "esac" {
+			hasShellClose = true
+		}
 	}
 	score := 0
 	if hasShebang {
@@ -380,6 +384,9 @@ func looksLikeInlineScript(body string) bool {
 	}
 	if hasShellCtrl {
 		score++
+		if hasShellClose {
+			score++
+		}
 	}
 	return score >= 2
 }
@@ -691,11 +698,22 @@ func TestInlineScriptAnalyzerEdgeCases(t *testing.T) {
 	if issues := analyzeFileInlineScripts(fset, "nondir.go", f3, newStringConstScope(nil)); len(issues) != 0 {
 		t.Fatalf("expected `set -example` not to be flagged as shell set directive, got: %v", issues)
 	}
-	// Valid POSIX `for item in a b;do` and multi-line `for item in a b\ndo` must count as shell control flow.
-	if !isShellControlLine("for item in a b;do", "") {
-		t.Fatal("expected `for item in a b;do` to be recognized as shell control line")
-	}
-	if !isShellControlLine("for item in a b", "do") {
-		t.Fatal("expected multi-line `for item in a b` followed by `do` to be recognized as shell control line")
+	// Full gate check: >80-line scripts whose only shell signals are `for ...;do`/`done`
+	// or multi-line `for ...\ndo`/`done` must be rejected by analyzeFileInlineScripts.
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{name: "semicolon_do", header: "for item in a b;do\n"},
+		{name: "multiline_do", header: "for item in a b\ndo\n"},
+	} {
+		src := fmt.Sprintf("package p\nvar s = %q\n", tc.header+manyEcho+manyEcho+"done\n")
+		fLoop, err := parser.ParseFile(fset, tc.name+".go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if issues := analyzeFileInlineScripts(fset, tc.name+".go", fLoop, newStringConstScope(nil)); len(issues) == 0 {
+			t.Fatalf("expected >80-line script with %s + done to be flagged by gate", tc.name)
+		}
 	}
 }

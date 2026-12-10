@@ -54,9 +54,6 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 		return zip.ErrFormat
 	}
 
-	diskNbr16 := binary.LittleEndian.Uint16(eocdBuf[4:6])
-	dirDiskNbr16 := binary.LittleEndian.Uint16(eocdBuf[6:8])
-	dirRecordsThisDisk16 := binary.LittleEndian.Uint16(eocdBuf[8:10])
 	totalEntries16 := binary.LittleEndian.Uint16(eocdBuf[10:12])
 	cdSize32 := binary.LittleEndian.Uint32(eocdBuf[12:16])
 	cdOff32 := binary.LittleEndian.Uint32(eocdBuf[16:20])
@@ -66,13 +63,15 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 	cdOff := uint64(cdOff32)
 	dirEndAnchor := eocdPos
 
-	// Match Go stdlib archive/zip.readDirectoryEnd exact ZIP64 activation condition.
-	needZip64 := dirRecordsThisDisk16 == 0xffff || totalEntries16 == 0xffff ||
-		cdSize32 == 0xffffffff || cdOff32 == 0xffffffff ||
-		diskNbr16 == 0xffff || dirDiskNbr16 == 0xffff
-	if needZip64 {
-		zip64Off, ok := findZip64EOCD(r, eocdPos, size)
-		if ok {
+	// Match Go stdlib archive/zip.readDirectoryEnd ZIP64 activation across
+	// Go 1.26.0 (which included cdSize == 0xffff) and Go 1.27+ (totalEntries/cdSize/cdOff).
+	needZip64 := totalEntries16 == 0xffff || cdSize32 == 0xffffffff || cdOff32 == 0xffffffff
+	go126Zip64Quirk := !needZip64 && cdSize32 == 0xffff
+	var z64Entries, z64Size, z64Off uint64
+	var z64Anchor int64
+	hasZip64 := false
+	if needZip64 || go126Zip64Quirk {
+		if zip64Off, ok := findZip64EOCD(r, eocdPos, size); ok {
 			var z64 [zip64EOCDMinLen]byte
 			if _, err := r.ReadAt(z64[:], zip64Off); err == nil &&
 				binary.LittleEndian.Uint32(z64[0:4]) == zip64EOCDSig {
@@ -81,13 +80,20 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 				if z64DiskNbr != z64DirDiskNbr {
 					return zip.ErrFormat
 				}
-				dirEndAnchor = zip64Off
-				totalEntries = binary.LittleEndian.Uint64(z64[32:40])
-				cdSize = binary.LittleEndian.Uint64(z64[40:48])
-				cdOff = binary.LittleEndian.Uint64(z64[48:56])
-				needZip64 = false
+				hasZip64 = true
+				z64Anchor = zip64Off
+				z64Entries = binary.LittleEndian.Uint64(z64[32:40])
+				z64Size = binary.LittleEndian.Uint64(z64[40:48])
+				z64Off = binary.LittleEndian.Uint64(z64[48:56])
 			}
 		}
+	}
+	if needZip64 && hasZip64 {
+		dirEndAnchor = z64Anchor
+		totalEntries = z64Entries
+		cdSize = z64Size
+		cdOff = z64Off
+		needZip64 = false
 	}
 	if needZip64 {
 		if totalEntries16 == 0xffff && uint64(maxEntries) < 0xffff {
@@ -104,24 +110,38 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 	if cdSize > maxCDBytes {
 		return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", cdSize, maxCDBytes)
 	}
-
-	// Walk actual PK\x01\x02 Central Directory headers from both Go's SFX-adjusted
-	// start offset (dirEndAnchor - cdSize) and declared cdOff (if distinct),
-	// without clamping by self-reported cdSize.
-	candidates := make([]int64, 0, 2)
-	if cdSize <= uint64(dirEndAnchor) {
-		rs := dirEndAnchor - int64(cdSize)
-		if rs >= 0 && rs < size {
-			candidates = append(candidates, rs)
+	if go126Zip64Quirk && hasZip64 {
+		if z64Entries > uint64(maxEntries) {
+			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
 		}
+		if z64Size > maxCDBytes {
+			return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", z64Size, maxCDBytes)
+		}
+	}
+
+	// Walk actual PK\x01\x02 Central Directory headers from every start offset
+	// Go's archive/zip.NewReader could select (without clamping by self-reported cdSize).
+	seenStart := map[int64]bool{}
+	addCandidate := func(off int64) {
+		if off >= 0 && off < size {
+			seenStart[off] = true
+		}
+	}
+	if cdSize <= uint64(dirEndAnchor) {
+		addCandidate(dirEndAnchor - int64(cdSize))
 	}
 	if cdOff < uint64(size) {
-		raw := int64(cdOff)
-		if len(candidates) == 0 || candidates[0] != raw {
-			candidates = append(candidates, raw)
+		addCandidate(int64(cdOff))
+	}
+	if go126Zip64Quirk && hasZip64 {
+		if z64Size <= uint64(z64Anchor) {
+			addCandidate(z64Anchor - int64(z64Size))
+		}
+		if z64Off < uint64(size) {
+			addCandidate(int64(z64Off))
 		}
 	}
-	for _, startOff := range candidates {
+	for startOff := range seenStart {
 		if err := walkZipCentralDirHeaders(r, startOff, size, maxEntries, maxCDBytes); err != nil {
 			return err
 		}
@@ -169,7 +189,7 @@ func findZip64EOCD(r io.ReaderAt, eocdPos, size int64) (int64, bool) {
 	}
 	diskWithZip64 := binary.LittleEndian.Uint32(loc[4:8])
 	totalDisks := binary.LittleEndian.Uint32(loc[16:20])
-	if diskWithZip64 != 0 || (totalDisks != 0 && totalDisks != 1) {
+	if diskWithZip64 != 0 || totalDisks != 1 {
 		return 0, false
 	}
 	zip64Off := binary.LittleEndian.Uint64(loc[8:16])

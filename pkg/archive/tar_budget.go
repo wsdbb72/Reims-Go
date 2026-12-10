@@ -21,6 +21,7 @@ type tarHeaderState int
 const (
 	tarStateReadHeader tarHeaderState = iota
 	tarStateReadPAXPayload
+	tarStateReadGNULongName
 	tarStateSkipBytes
 	tarStateReadGNUSparseExt
 )
@@ -35,16 +36,20 @@ type tarPhysicalHeaderCounter struct {
 	count      int
 	exceeded   bool
 
-	state          tarHeaderState
-	hdrBuf         [tarBlockSize]byte
-	hdrFill        int
-	skipRem        int64
-	paxSize        int64
-	paxBuf         []byte
-	paxPadRem      int64
-	pendingPAXSize int64
-	hasPAXSize     bool
-	pendingPhys    int64
+	state              tarHeaderState
+	hdrBuf             [tarBlockSize]byte
+	hdrFill            int
+	skipRem            int64
+	metaSize           int64
+	metaBuf            []byte
+	metaPadRem         int64
+	pendingPAXSize     int64
+	hasPAXSize         bool
+	pendingPAXDirSlash bool
+	hasPAXPath         bool
+	pendingGNUDirSlash bool
+	hasGNULongName     bool
+	pendingPhys        int64
 }
 
 func newTarPhysicalHeaderCounter(r io.Reader, maxEntries int) *tarPhysicalHeaderCounter {
@@ -82,26 +87,37 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				c.state = tarStateReadHeader
 				c.hdrFill = 0
 			}
-		case tarStateReadPAXPayload:
-			remData := c.paxSize - int64(len(c.paxBuf))
+		case tarStateReadPAXPayload, tarStateReadGNULongName:
+			remData := c.metaSize - int64(len(c.metaBuf))
 			if remData > 0 {
 				take := int64(len(data))
 				if take > remData {
 					take = remData
 				}
-				c.paxBuf = append(c.paxBuf, data[:take]...)
+				c.metaBuf = append(c.metaBuf, data[:take]...)
 				data = data[take:]
-				if int64(len(c.paxBuf)) < c.paxSize {
+				if int64(len(c.metaBuf)) < c.metaSize {
 					continue
 				}
 			}
-			if sz, ok := extractPAXSizeOverride(c.paxBuf); ok {
-				c.pendingPAXSize = sz
-				c.hasPAXSize = true
+			if c.state == tarStateReadPAXPayload {
+				sz, hasSz, dirSlash, hasPath := extractPAXOverrides(c.metaBuf)
+				if hasSz {
+					c.pendingPAXSize = sz
+					c.hasPAXSize = true
+				}
+				if hasPath {
+					c.pendingPAXDirSlash = dirSlash
+					c.hasPAXPath = true
+				}
+			} else {
+				longName := strings.TrimRight(string(c.metaBuf), "\x00")
+				c.pendingGNUDirSlash = strings.HasSuffix(longName, "/")
+				c.hasGNULongName = true
 			}
-			c.paxBuf = nil
-			if c.paxPadRem > 0 {
-				c.skipRem = c.paxPadRem
+			c.metaBuf = nil
+			if c.metaPadRem > 0 {
+				c.skipRem = c.metaPadRem
 				c.state = tarStateSkipBytes
 			} else {
 				c.state = tarStateReadHeader
@@ -174,6 +190,8 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		// Match archive/tar: each local PAX header replaces any previous pending local PAX map.
 		c.hasPAXSize = false
 		c.pendingPAXSize = 0
+		c.hasPAXPath = false
+		c.pendingPAXDirSlash = false
 		if rawSize > maxPAXInspectBytes {
 			return fmt.Errorf("tar PAX header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
@@ -185,16 +203,20 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		if err != nil {
 			return err
 		}
-		c.paxSize = rawSize
-		c.paxPadRem = padded - rawSize
-		c.paxBuf = c.paxBuf[:0]
+		c.metaSize = rawSize
+		c.metaPadRem = padded - rawSize
+		c.metaBuf = c.metaBuf[:0]
 		c.state = tarStateReadPAXPayload
 		return nil
 	case tar.TypeXGlobalHeader:
 		// Match archive/tar: TypeXGlobalHeader terminates Next() and discards any
-		// prior unconsumed local PAX size override.
+		// prior unconsumed local PAX overrides.
 		c.hasPAXSize = false
 		c.pendingPAXSize = 0
+		c.hasPAXPath = false
+		c.pendingPAXDirSlash = false
+		c.hasGNULongName = false
+		c.pendingGNUDirSlash = false
 		if rawSize > maxPAXInspectBytes {
 			return fmt.Errorf("tar metadata header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
@@ -209,7 +231,26 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 			c.state = tarStateReadHeader
 		}
 		return nil
-	case tar.TypeGNULongName, tar.TypeGNULongLink:
+	case tar.TypeGNULongName:
+		if rawSize > maxPAXInspectBytes {
+			return fmt.Errorf("tar GNU long name size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
+		}
+		if rawSize == 0 {
+			c.hasGNULongName = true
+			c.pendingGNUDirSlash = false
+			c.state = tarStateReadHeader
+			return nil
+		}
+		padded, err := roundUpTarBlock(rawSize)
+		if err != nil {
+			return err
+		}
+		c.metaSize = rawSize
+		c.metaPadRem = padded - rawSize
+		c.metaBuf = c.metaBuf[:0]
+		c.state = tarStateReadGNULongName
+		return nil
+	case tar.TypeGNULongLink:
 		if rawSize > maxPAXInspectBytes {
 			return fmt.Errorf("tar metadata header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
@@ -225,8 +266,7 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		}
 		return nil
 	case tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
-		c.hasPAXSize = false
-		c.pendingPAXSize = 0
+		c.clearPendingMeta()
 		c.state = tarStateReadHeader
 		return nil
 	case tar.TypeGNUSparse:
@@ -234,8 +274,7 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		if c.hasPAXSize {
 			phys = c.pendingPAXSize
 		}
-		c.hasPAXSize = false
-		c.pendingPAXSize = 0
+		c.clearPendingMeta()
 		if c.hdrBuf[482] != 0 {
 			c.pendingPhys = phys
 			c.state = tarStateReadGNUSparseExt
@@ -253,12 +292,18 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		}
 		return nil
 	default:
+		// Match archive/tar: legacy TypeRegA ('\x00') whose effective name ends
+		// with '/' is treated as TypeDir with zero payload bytes.
+		isLegacyDir := tf == tar.TypeRegA && c.effectiveNameEndsWithSlash()
 		phys := rawSize
 		if c.hasPAXSize {
 			phys = c.pendingPAXSize
 		}
-		c.hasPAXSize = false
-		c.pendingPAXSize = 0
+		c.clearPendingMeta()
+		if isLegacyDir {
+			c.state = tarStateReadHeader
+			return nil
+		}
 		if phys > 0 {
 			padded, err := roundUpTarBlock(phys)
 			if err != nil {
@@ -271,6 +316,29 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		}
 		return nil
 	}
+}
+
+func (c *tarPhysicalHeaderCounter) clearPendingMeta() {
+	c.hasPAXSize = false
+	c.pendingPAXSize = 0
+	c.hasPAXPath = false
+	c.pendingPAXDirSlash = false
+	c.hasGNULongName = false
+	c.pendingGNUDirSlash = false
+}
+
+func (c *tarPhysicalHeaderCounter) effectiveNameEndsWithSlash() bool {
+	if c.hasPAXPath {
+		return c.pendingPAXDirSlash
+	}
+	if c.hasGNULongName {
+		return c.pendingGNUDirSlash
+	}
+	rawName := c.hdrBuf[0:100]
+	if i := bytes.IndexByte(rawName, 0); i >= 0 {
+		rawName = rawName[:i]
+	}
+	return len(rawName) > 0 && rawName[len(rawName)-1] == '/'
 }
 
 func roundUpTarBlock(n int64) (int64, error) {
@@ -333,14 +401,10 @@ func parseTarHeaderSize(field []byte) (int64, error) {
 	return v, nil
 }
 
-// extractPAXSizeOverride scans a PAX extended header body ("<len> <k>=<v>\n")
-// for a "size=" override record.
-func extractPAXSizeOverride(raw []byte) (int64, bool) {
+// extractPAXOverrides scans a PAX extended header body ("<len> <k>=<v>\n")
+// for "size=" and "path=" override records, matching archive/tar empty-value clearing.
+func extractPAXOverrides(raw []byte) (sizeVal int64, hasSize bool, pathEndsSlash bool, hasPath bool) {
 	s := string(raw)
-	var (
-		found bool
-		val   int64
-	)
 	for len(s) > 0 {
 		sp := strings.IndexByte(s, ' ')
 		if sp <= 0 {
@@ -353,17 +417,26 @@ func extractPAXSizeOverride(raw []byte) (int64, bool) {
 		rec := s[sp+1 : recLen]
 		s = s[recLen:]
 		rec = strings.TrimSuffix(rec, "\n")
-		if strings.HasPrefix(rec, "size=") {
+		switch {
+		case strings.HasPrefix(rec, "size="):
 			rawVal := rec[5:]
 			if rawVal == "" {
-				// Per PAX spec and archive/tar, an empty value deletes/clears the key.
-				val = 0
-				found = false
+				sizeVal = 0
+				hasSize = false
 			} else if n, err := strconv.ParseInt(rawVal, 10, 64); err == nil && n >= 0 {
-				val = n
-				found = true
+				sizeVal = n
+				hasSize = true
+			}
+		case strings.HasPrefix(rec, "path="):
+			rawVal := rec[5:]
+			if rawVal == "" {
+				pathEndsSlash = false
+				hasPath = false
+			} else {
+				pathEndsSlash = strings.HasSuffix(rawVal, "/")
+				hasPath = true
 			}
 		}
 	}
-	return val, found
+	return sizeVal, hasSize, pathEndsSlash, hasPath
 }

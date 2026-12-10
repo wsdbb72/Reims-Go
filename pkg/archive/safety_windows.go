@@ -5,10 +5,29 @@ package archive
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
 const winFileFlagOpenReparsePoint = 0x00200000
+
+// winExtendedPath applies Windows extended-length path prefixing (\\?\ or
+// \\?\UNC\) for long paths so CreateFileW does not fail past MAX_PATH on
+// Windows builds without LongPathsEnabled, matching Go's os.fixLongPath.
+func winExtendedPath(path string) (string, error) {
+	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return `\\?\UNC\` + strings.TrimPrefix(abs, `\\`), nil
+	}
+	return `\\?\` + abs, nil
+}
 
 // openVerifiedRoot opens cleanDir as an *os.Root while simultaneously holding a
 // FILE_FLAG_OPEN_REPARSE_POINT handle to cleanDir and comparing kernel
@@ -16,7 +35,11 @@ const winFileFlagOpenReparsePoint = 0x00200000
 // GetFileInformationByHandle—avoiding Windows os.Lstat/os.SameFile lazy path
 // re-opening and eliminating TOCTOU between reparse check and root open.
 func openVerifiedRoot(cleanDir string) (*os.Root, error) {
-	utf16Path, err := syscall.UTF16PtrFromString(cleanDir)
+	winPath, err := winExtendedPath(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve verification root path: %w", err)
+	}
+	utf16Path, err := syscall.UTF16PtrFromString(winPath)
 	if err != nil {
 		return nil, fmt.Errorf("encode verification root path: %w", err)
 	}

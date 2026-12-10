@@ -320,7 +320,9 @@ func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {
 		}
 		backupPath = bf.Name()
 		_ = bf.Close()
-		_ = os.Remove(backupPath)
+		if rmErr := os.Remove(backupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("clear backup placeholder %s: %w", backupPath, rmErr)
+		}
 		if err := os.Rename(finalDest, backupPath); err != nil {
 			return err
 		}
