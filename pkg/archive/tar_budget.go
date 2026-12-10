@@ -112,7 +112,8 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				}
 			} else {
 				// Match archive/tar parseString (truncate at first NUL) and
-				// reader.go (only non-empty GNU long name overrides hdr.Name).
+				// reader.go (later GNU long name replaces any previous one;
+				// empty string clears the override so PAX/raw header takes over).
 				b := c.metaBuf
 				if i := bytes.IndexByte(b, 0); i >= 0 {
 					b = b[:i]
@@ -120,6 +121,9 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				if len(b) > 0 {
 					c.pendingGNUDirSlash = b[len(b)-1] == '/'
 					c.hasGNULongName = true
+				} else {
+					c.pendingGNUDirSlash = false
+					c.hasGNULongName = false
 				}
 			}
 			c.metaBuf = nil
@@ -239,11 +243,13 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		}
 		return nil
 	case tar.TypeGNULongName:
+		c.hasGNULongName = false
+		c.pendingGNUDirSlash = false
 		if rawSize > maxPAXInspectBytes {
 			return fmt.Errorf("tar GNU long name size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
 		if rawSize == 0 {
-			// Empty GNU long name does not override hdr.Name in archive/tar.
+			// Empty GNU long name clears any prior GNU long name override.
 			c.state = tarStateReadHeader
 			return nil
 		}
@@ -334,7 +340,8 @@ func (c *tarPhysicalHeaderCounter) clearPendingMeta() {
 }
 
 // effectiveNameEndsWithSlash matches archive/tar precedence: PAX is merged
-// first, then any non-empty GNU long name overrides hdr.Name, else raw header.
+// first, then any non-empty GNU long name overrides hdr.Name, else USTAR
+// prefix + "/" + name (when ustar\x00 magic is present) or raw name.
 func (c *tarPhysicalHeaderCounter) effectiveNameEndsWithSlash() bool {
 	if c.hasGNULongName {
 		return c.pendingGNUDirSlash
@@ -346,7 +353,20 @@ func (c *tarPhysicalHeaderCounter) effectiveNameEndsWithSlash() bool {
 	if i := bytes.IndexByte(rawName, 0); i >= 0 {
 		rawName = rawName[:i]
 	}
-	return len(rawName) > 0 && rawName[len(rawName)-1] == '/'
+	if len(rawName) > 0 {
+		return rawName[len(rawName)-1] == '/'
+	}
+	if bytes.Equal(c.hdrBuf[257:263], []byte("ustar\x00")) {
+		prefix := c.hdrBuf[345:500]
+		if i := bytes.IndexByte(prefix, 0); i >= 0 {
+			prefix = prefix[:i]
+		}
+		if len(prefix) > 0 {
+			// archive/tar joins prefix + "/" + "", which ends with '/'.
+			return true
+		}
+	}
+	return false
 }
 
 func roundUpTarBlock(n int64) (int64, error) {
