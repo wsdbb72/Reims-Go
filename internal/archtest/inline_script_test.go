@@ -83,10 +83,11 @@ func (s *stringConstScope) addPackageConstDecl(gd *ast.GenDecl) {
 	}
 }
 
-// addLocalConstDecl evaluates each local const ValueSpec RHS in the current
-// scope BEFORE binding its LHS names (matching Go's scoping rule so
-// `const x = x + "b"` resolves outer `x` instead of falsely self-looping).
-func (s *stringConstScope) addLocalConstDecl(gd *ast.GenDecl) {
+// addLocalConstDecl evaluates and checks each local const ValueSpec in order
+// (checking and evaluating RHS in the current scope BEFORE binding its LHS
+// names) so both outer rebinding (`const x = x + "b"`) and intra-block
+// concatenation (`const ( a = ...; b = a + ... )`) are handled accurately.
+func (s *stringConstScope) addLocalConstDecl(fset *token.FileSet, relPath string, gd *ast.GenDecl, issues *[]string, reportedPos map[token.Pos]bool) {
 	if gd == nil || gd.Tok != token.CONST {
 		return
 	}
@@ -102,8 +103,12 @@ func (s *stringConstScope) addLocalConstDecl(gd *ast.GenDecl) {
 		} else {
 			vals = prevValues
 		}
+		for _, val := range vs.Values {
+			checkInlineScriptExpr(fset, relPath, val, s, issues, reportedPos)
+		}
 		evaluated := make([]struct {
 			name string
+			pos  token.Pos
 			val  string
 			ok   bool
 		}, 0, len(vs.Names))
@@ -114,17 +119,19 @@ func (s *stringConstScope) addLocalConstDecl(gd *ast.GenDecl) {
 			if i >= len(vals) {
 				evaluated = append(evaluated, struct {
 					name string
+					pos  token.Pos
 					val  string
 					ok   bool
-				}{name: name.Name})
+				}{name: name.Name, pos: name.Pos()})
 				continue
 			}
 			v, ok := evalScopedConstString(vals[i], s, map[string]bool{})
 			evaluated = append(evaluated, struct {
 				name string
+				pos  token.Pos
 				val  string
 				ok   bool
-			}{name: name.Name, val: v, ok: ok})
+			}{name: name.Name, pos: name.Pos(), val: v, ok: ok})
 		}
 		for _, item := range evaluated {
 			if item.ok {
@@ -132,6 +139,12 @@ func (s *stringConstScope) addLocalConstDecl(gd *ast.GenDecl) {
 				delete(s.raw, item.name)
 				delete(s.failed, item.name)
 				delete(s.shadowed, item.name)
+				lines := strings.Count(item.val, "\n") + 1
+				if lines > maxInlineScriptLines && looksLikeInlineScript(item.val) && !reportedPos[item.pos] {
+					reportedPos[item.pos] = true
+					pos := fset.Position(item.pos)
+					*issues = append(*issues, fmt.Sprintf("%s:%d: inline script string const %q has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, item.name, lines, maxInlineScriptLines))
+				}
 			} else {
 				// Non-string local const still shadows any outer string const.
 				s.shadow(item.name)
@@ -263,17 +276,39 @@ func isShellSetDirective(line string) bool {
 	return hasStrict
 }
 
+func isShellIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, ch := range s {
+		if i == 0 {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_') {
+				return false
+			}
+		} else {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isShellControlLine(line string) bool {
 	if strings.HasPrefix(line, "if [") || strings.HasPrefix(line, "if [[") {
 		return true
 	}
-	if strings.HasPrefix(line, "for ") && (strings.Contains(line, " in ") || strings.HasSuffix(line, "; do") || strings.Contains(line, "; do ")) {
+	fields := strings.Fields(line)
+	if len(fields) >= 4 && fields[0] == "for" && isShellIdent(fields[1]) && fields[2] == "in" {
+		if strings.HasSuffix(line, "; do") || strings.Contains(line, "; do ") || strings.ContainsAny(line, `$"*'`+"`") {
+			return true
+		}
+	}
+	if strings.HasPrefix(line, "while [") || strings.HasPrefix(line, "while [[") || strings.HasPrefix(line, "while read ") ||
+		(strings.HasPrefix(line, "while ") && (strings.HasSuffix(line, "; do") || strings.Contains(line, "; do "))) {
 		return true
 	}
-	if strings.HasPrefix(line, "while ") && (strings.Contains(line, "; do") || strings.HasPrefix(line, "while [") || strings.HasPrefix(line, "while read ")) {
-		return true
-	}
-	if strings.HasPrefix(line, "case ") && (strings.HasSuffix(line, " in") || strings.Contains(line, " in ")) {
+	if len(fields) >= 3 && fields[0] == "case" && fields[len(fields)-1] == "in" {
 		return true
 	}
 	return false
@@ -434,15 +469,7 @@ func walkBlockInlineScripts(fset *token.FileSet, relPath string, block *ast.Bloc
 		case *ast.DeclStmt:
 			if gd, ok := st.Decl.(*ast.GenDecl); ok {
 				if gd.Tok == token.CONST {
-					// Check initializers in current scope BEFORE adding local const names.
-					for _, sp := range gd.Specs {
-						if vs, ok := sp.(*ast.ValueSpec); ok {
-							for _, val := range vs.Values {
-								checkInlineScriptExpr(fset, relPath, val, sc, issues, reportedPos)
-							}
-						}
-					}
-					sc.addLocalConstDecl(gd)
+					sc.addLocalConstDecl(fset, relPath, gd, issues, reportedPos)
 				} else {
 					for _, sp := range gd.Specs {
 						if vs, ok := sp.(*ast.ValueSpec); ok {
@@ -626,14 +653,24 @@ func TestInlineScriptAnalyzerEdgeCases(t *testing.T) {
 		t.Fatal("expected local const rebinding outer const to be flagged")
 	}
 
-	// Plain prose containing mid-text `set -eu` AND English lines starting with `for ` or `case ` must NOT false-positive.
-	proseSrc := fmt.Sprintf("package p\nvar doc = %q\n", manyProse+"set -eu\nfor example, run this.\ncase study details.\n"+manyProse)
+	// Plain prose containing mid-text `set -eu` AND English lines with `for ... in ...` or `case ... in ...` must NOT false-positive.
+	proseSrc := fmt.Sprintf("package p\nvar doc = %q\n", manyProse+"set -eu\nfor items in the list, run this.\ncase work in progress.\n"+manyProse)
 	f2, err := parser.ParseFile(fset, "prose.go", proseSrc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if issues := analyzeFileInlineScripts(fset, "prose.go", f2, newStringConstScope(nil)); len(issues) != 0 {
 		t.Fatalf("expected plain prose not to be flagged, got: %v", issues)
+	}
+
+	// Intra-block const concatenation (`const ( a = ...; b = a + ... )`) must be caught.
+	intraBlockSrc := fmt.Sprintf("package p\nfunc f() string {\n\tconst (\n\t\ta = %q\n\t\tb = a + %q\n\t)\n\treturn b\n}\n", "set -eu\n"+manyEcho, manyEcho)
+	fIntra, err := parser.ParseFile(fset, "intra.go", intraBlockSrc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := analyzeFileInlineScripts(fset, "intra.go", fIntra, newStringConstScope(nil)); len(issues) == 0 {
+		t.Fatal("expected intra-block local const concatenation to be flagged")
 	}
 
 	// Non-directive `set -example` on first line must NOT false-positive.

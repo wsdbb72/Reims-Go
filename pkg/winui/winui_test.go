@@ -65,6 +65,12 @@ func TestWrapUTF16Rules(t *testing.T) {
 		t.Fatalf("multi-paragraph exact-fit MaxLines wrap = %#v", multi)
 	}
 
+	// Custom ellipsis wider than maxW must itself be clamped to fit maxW.
+	narrow := wrapUTF16("abcd\nefgh\nijkl", 20, WrapOptions{MaxLines: 2, Ellipsis: "..."}, fit10)
+	if len(narrow) != 2 || narrow[0] != "ab" || narrow[1] != ".." {
+		t.Fatalf("narrow-column ellipsis wrap = %#v", narrow)
+	}
+
 	// Closing punctuation pullback after a supplementary-plane emoji (UTF-16
 	// surrogate pair) must never split the surrogate pair into U+FFFD.
 	surrogate := wrapUTF16("A😀）", 30, WrapOptions{}, fit10)

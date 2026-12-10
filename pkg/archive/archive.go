@@ -268,14 +268,56 @@ func unregisterTrackedSymlink(symlinks []*trackedSymlink, rel string, removedInf
 	return kept
 }
 
-func unregisterTrackedFile(extractedFiles map[string]os.FileInfo, rel string) {
-	delete(extractedFiles, rel)
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		for k := range extractedFiles {
-			if strings.EqualFold(k, rel) {
-				delete(extractedFiles, k)
+type trackedFileIndex struct {
+	byPath  map[string]os.FileInfo
+	byLower map[string][]string
+}
+
+func newTrackedFileIndex() *trackedFileIndex {
+	return &trackedFileIndex{
+		byPath:  map[string]os.FileInfo{},
+		byLower: map[string][]string{},
+	}
+}
+
+func (idx *trackedFileIndex) record(rel string, info os.FileInfo) {
+	if _, existed := idx.byPath[rel]; !existed {
+		low := strings.ToLower(rel)
+		idx.byLower[low] = append(idx.byLower[low], rel)
+	}
+	idx.byPath[rel] = info
+}
+
+// unregister removes rel in O(1) and, only when removedInfo is non-nil, checks
+// same-case-fold siblings to remove aliases that actually vanished on a
+// case-insensitive volume without ever unregistering distinct case-sensitive
+// files or sibling hardlinks.
+func (idx *trackedFileIndex) unregister(root *os.Root, rel string, removedInfo os.FileInfo) {
+	low := strings.ToLower(rel)
+	delete(idx.byPath, rel)
+	bucket := idx.byLower[low]
+	if len(bucket) == 0 {
+		return
+	}
+	kept := bucket[:0]
+	for _, k := range bucket {
+		if k == rel {
+			continue
+		}
+		if removedInfo != nil {
+			if prevInfo, ok := idx.byPath[k]; ok && os.SameFile(prevInfo, removedInfo) {
+				if _, err := root.Lstat(filepath.FromSlash(k)); errors.Is(err, os.ErrNotExist) {
+					delete(idx.byPath, k)
+					continue
+				}
 			}
 		}
+		kept = append(kept, k)
+	}
+	if len(kept) == 0 {
+		delete(idx.byLower, low)
+	} else {
+		idx.byLower[low] = kept
 	}
 }
 
@@ -303,7 +345,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 	// Track regular files written by this extraction invocation (and their
 	// os.FileInfo identity) so hardlinks and Windows symlink copy fallbacks
 	// cannot reference pre-existing files outside this archive.
-	extractedFiles := map[string]os.FileInfo{}
+	extractedFiles := newTrackedFileIndex()
 	var symlinks []*trackedSymlink
 	symlinksVerified := false
 
@@ -389,7 +431,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, outRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, outRel)
+			extractedFiles.unregister(root, outRel, removedInfo)
 
 			mode := opts.FileMode
 			if mode == 0 {
@@ -402,7 +444,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 			}
 			totalWritten += n
 			if st, serr := root.Lstat(filepath.FromSlash(outRel)); serr == nil && st.Mode().IsRegular() {
-				extractedFiles[outRel] = st
+				extractedFiles.record(outRel, st)
 			}
 			if opts.OnFile != nil {
 				absPath := filepath.Join(cleanDest, filepath.FromSlash(outRel))
@@ -425,7 +467,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 			if err != nil || linkIsRoot {
 				return fmt.Errorf("illegal tar hardlink target %q for %s", hdr.Linkname, hdr.Name)
 			}
-			recorded, err := verifyExtractedRegularFile(root, linkRel, extractedFiles)
+			recorded, err := verifyExtractedRegularFile(root, linkRel, extractedFiles.byPath)
 			if err != nil {
 				return fmt.Errorf("illegal tar hardlink target %q for %s: %w", hdr.Linkname, hdr.Name, err)
 			}
@@ -439,7 +481,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace hardlink %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, cleanRel)
+			extractedFiles.unregister(root, cleanRel, removedInfo)
 			if err := root.Link(filepath.FromSlash(linkRel), filepath.FromSlash(cleanRel)); err != nil {
 				return fmt.Errorf("create hardlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
 			}
@@ -448,7 +490,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				_ = root.Remove(filepath.FromSlash(cleanRel))
 				return fmt.Errorf("illegal tar hardlink target %q for %s: target changed during extraction", hdr.Linkname, hdr.Name)
 			}
-			extractedFiles[cleanRel] = st
+			extractedFiles.record(cleanRel, st)
 		case tar.TypeSymlink:
 			if !opts.AllowSymlinks {
 				return fmt.Errorf("symlink entry is not allowed in tar: %s", hdr.Name)
@@ -474,18 +516,18 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace symlink %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, cleanRel)
+			extractedFiles.unregister(root, cleanRel, removedInfo)
 			if err := root.Symlink(filepath.FromSlash(normLink), filepath.FromSlash(cleanRel)); err != nil {
 				// Windows without Developer Mode or admin rights denies os.Symlink;
 				// fall back to bounded root-confined copying only when the final
 				// target resolves inside root to a regular file extracted by this archive.
 				if runtime.GOOS == "windows" {
 					remaining := opts.MaxTotalBytes - totalWritten
-					n, sumHex, copyErr := copyExtractedRegularFromRoot(root, resolvedRel, cleanRel, extractedFiles, opts.MaxFileBytes, remaining, opts.OnFile != nil)
+					n, sumHex, copyErr := copyExtractedRegularFromRoot(root, resolvedRel, cleanRel, extractedFiles.byPath, opts.MaxFileBytes, remaining, opts.OnFile != nil)
 					if copyErr == nil {
 						totalWritten += n
 						if st, serr := root.Lstat(filepath.FromSlash(cleanRel)); serr == nil && st.Mode().IsRegular() {
-							extractedFiles[cleanRel] = st
+							extractedFiles.record(cleanRel, st)
 						}
 						if opts.OnFile != nil {
 							absPath := filepath.Join(cleanDest, filepath.FromSlash(cleanRel))

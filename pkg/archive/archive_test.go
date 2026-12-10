@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -426,11 +427,15 @@ func TestValidateSymlinkRejectsWindowsDirectoryJunction(t *testing.T) {
 	if err := VerifyContainedSymlinks(juncPath); err == nil {
 		t.Fatal("expected VerifyContainedSymlinks to reject directory junction passed as root")
 	}
+	if err := VerifyContainedSymlinks(juncPath + string(os.PathSeparator)); err == nil {
+		t.Fatal("expected VerifyContainedSymlinks to reject trailing-separator directory junction root")
+	}
 }
 
-func TestExtractZipCentralDirWalkRejectsSpoofedEOCDCount(t *testing.T) {
-	// Build a real 4-entry zip, then tamper EOCD totalEntries down to 1 so only
-	// an actual Central Directory walk catches MaxEntries=2 before zip.NewReader.
+func TestExtractZipCentralDirWalkRejectsSpoofedEOCDCountAndSize(t *testing.T) {
+	// Build a real 4-entry zip, then tamper BOTH EOCD totalEntries (down to 1)
+	// AND EOCD cdSize (down to 46 bytes) so only an unbounded Central Directory
+	// walk catches MaxEntries=2 before zip.NewReader allocates []*zip.File.
 	z := buildTestZip(t, []struct {
 		name string
 		body []byte
@@ -451,11 +456,24 @@ func TestExtractZipCentralDirWalkRejectsSpoofedEOCDCount(t *testing.T) {
 	}
 	binary.LittleEndian.PutUint16(raw[eocdOff+8:eocdOff+10], 1)
 	binary.LittleEndian.PutUint16(raw[eocdOff+10:eocdOff+12], 1)
+	binary.LittleEndian.PutUint32(raw[eocdOff+12:eocdOff+16], 46)
 	if err := os.WriteFile(z, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := ExtractZip(z, t.TempDir(), Options{MaxEntries: 2}); err == nil || !strings.Contains(err.Error(), "maximum entry count") {
-		t.Fatalf("expected Central Directory walk to reject spoofed EOCD with 4 actual entries, got: %v", err)
+		t.Fatalf("expected Central Directory walk to reject spoofed EOCD count+size with 4 actual entries, got: %v", err)
+	}
+}
+
+func TestTarBlockRoundUpRejectsInt64Overflow(t *testing.T) {
+	if _, err := roundUpTarBlock(math.MaxInt64); err == nil {
+		t.Fatal("expected roundUpTarBlock(MaxInt64) to return overflow error instead of wrapping negative")
+	}
+	if _, err := roundUpTarBlock(math.MaxInt64 - 10); err == nil {
+		t.Fatal("expected roundUpTarBlock(MaxInt64-10) to return overflow error")
+	}
+	if got, err := parseTarHeaderSize([]byte(" 000012\x00999 ")); err != nil || got != 0o12 {
+		t.Fatalf("parseTarHeaderSize with embedded NUL = (%d, %v), want (10, nil)", got, err)
 	}
 }
 

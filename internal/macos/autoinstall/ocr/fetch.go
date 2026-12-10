@@ -183,15 +183,24 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		return finalDest, nil
 	}
 
-	var errs []string
+	var (
+		errs        []string
+		cleanupErrs []error
+	)
 	for _, cand := range candidates {
 		if err := ctx.Err(); err != nil {
+			if len(cleanupErrs) > 0 {
+				return "", errors.Join(append([]error{err}, cleanupErrs...)...)
+			}
 			return "", err
 		}
 		// Isolate each attempt in its own same-volume temp directory so timeouts,
 		// cancellations, or hash mismatches never accumulate orphaned .part/.aria2 files.
 		attemptDir, err := os.MkdirTemp(destDir, "."+spec.Name+".attempt-*")
 		if err != nil {
+			if len(cleanupErrs) > 0 {
+				return "", errors.Join(append([]error{err}, cleanupErrs...)...)
+			}
 			return "", err
 		}
 		partDest := filepath.Join(attemptDir, spec.Name)
@@ -207,6 +216,7 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		})
 		if err != nil {
 			if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", attemptDir, rmErr))
 				errs = append(errs, fmt.Sprintf("%s: %v (cleanup failed: %v)", cand.url, err, rmErr))
 			} else {
 				errs = append(errs, fmt.Sprintf("%s: %v", cand.url, err))
@@ -222,6 +232,7 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 				_ = os.Remove(gotPath)
 			}
 			if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", attemptDir, rmErr))
 				errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s; cleanup failed: %v)", cand.url, actual, wantHash, rmErr))
 			} else {
 				errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s)", cand.url, actual, wantHash))
@@ -229,28 +240,45 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			continue
 		}
 		pubErr := publishRapidOCRAsset(destDir, spec.Name, gotPath, wantHash)
-		rmErr := removeAttemptDirWithRetry(attemptDir)
+		if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", attemptDir, rmErr))
+		}
 		if pubErr != nil {
 			if gotPath != partDest {
 				_ = os.Remove(gotPath)
 			}
-			if rmErr != nil {
-				return "", errors.Join(pubErr, rmErr)
+			if len(cleanupErrs) > 0 {
+				return "", errors.Join(append([]error{pubErr}, cleanupErrs...)...)
 			}
 			return "", pubErr
 		}
+		if len(cleanupErrs) > 0 {
+			return "", fmt.Errorf("published %s but failed to remove temporary attempt files: %w", spec.Name, errors.Join(cleanupErrs...))
+		}
 		return finalDest, nil
 	}
-	return "", fmt.Errorf("all RapidOCR mirrors failed for %s: %s", spec.Name, strings.Join(errs, "; "))
+	baseErr := fmt.Errorf("all RapidOCR mirrors failed for %s: %s", spec.Name, strings.Join(errs, "; "))
+	if len(cleanupErrs) > 0 {
+		return "", errors.Join(append([]error{baseErr}, cleanupErrs...)...)
+	}
+	return "", baseErr
 }
+
+// attemptCleanupRetries and attemptCleanupBaseDelay are package-internal knobs
+// for tests exercising retry exhaustion without waiting seconds.
+var (
+	attemptCleanupRetries   = 12
+	attemptCleanupBaseDelay = 15 * time.Millisecond
+)
 
 // removeAttemptDirWithRetry removes a per-attempt staging directory, retrying
 // briefly to tolerate Windows async-cancel races where the host download
 // goroutine finishes closing its .part file handle a few milliseconds after cancel.
 func removeAttemptDirWithRetry(dir string) error {
 	var lastErr error
-	delay := 15 * time.Millisecond
-	for attempt := 0; attempt < 12; attempt++ {
+	delay := attemptCleanupBaseDelay
+	maxDelay := delay * 10
+	for attempt := 0; attempt < attemptCleanupRetries; attempt++ {
 		lastErr = os.RemoveAll(dir)
 		if lastErr == nil {
 			return nil
@@ -259,8 +287,8 @@ func removeAttemptDirWithRetry(dir string) error {
 			return nil
 		}
 		time.Sleep(delay)
-		if delay < 150*time.Millisecond {
-			delay += 15 * time.Millisecond
+		if delay < maxDelay {
+			delay += attemptCleanupBaseDelay
 		}
 	}
 	return lastErr

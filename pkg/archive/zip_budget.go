@@ -22,11 +22,12 @@ const (
 	zipBytesPerEntry = 2048
 )
 
-// checkZipCentralDirBudget locates the ZIP EOCD (matching archive/zip's
-// trailing-data and ZIP64 rules), enforces Central Directory byte budget
-// without integer overflow, and streams the actual Central Directory headers
-// on disk (with zero per-entry heap allocation) to reject archives exceeding
-// maxEntries BEFORE archive/zip.NewReader allocates []*zip.File.
+// checkZipCentralDirBudget mirrors Go stdlib archive/zip's EOCD search windows,
+// ZIP64 locator parsing, and SFX base-offset logic, then streams the actual
+// Central Directory headers on disk (without relying on self-reported EOCD
+// entry count or directory size as stopping bounds) so archives exceeding
+// maxEntries or safe CD byte budget are rejected BEFORE archive/zip.NewReader
+// allocates []*zip.File.
 func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 	if size < zipEOCDMinLen {
 		return errors.New("zip archive is truncated")
@@ -45,47 +46,28 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 		}
 	}
 
-	searchLen := int64(zipEOCDMinLen + zipMaxCommentLen)
-	if searchLen > size {
-		searchLen = size
+	// Match Go stdlib archive/zip.readDirectoryEnd two-window search (1 KiB, then 65 KiB).
+	eocdPos, eocdBuf, err := findZipEOCD(r, size)
+	if err != nil {
+		return err
 	}
-	tailOff := size - searchLen
-	tail := make([]byte, searchLen)
-	if _, err := r.ReadAt(tail, tailOff); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("read zip end of central directory: %w", err)
-	}
-
-	eocdIdx := -1
-	for i := len(tail) - zipEOCDMinLen; i >= 0; i-- {
-		if binary.LittleEndian.Uint32(tail[i:i+4]) != zipEOCDSig {
-			continue
-		}
-		commentLen := int(binary.LittleEndian.Uint16(tail[i+20 : i+22]))
-		// Match archive/zip: EOCD comment must fit inside the file, allowing
-		// trailing bytes after the comment as Go's archive/zip.findDirectoryEnd does.
-		if i+zipEOCDMinLen+commentLen <= len(tail) {
-			eocdIdx = i
-			break
-		}
-	}
-	if eocdIdx < 0 {
+	if eocdPos < 0 {
 		// Let zip.NewReader return its standard invalid-zip error on malformed files.
 		return nil
 	}
 
-	eocd := tail[eocdIdx:]
-	totalEntries16 := binary.LittleEndian.Uint16(eocd[10:12])
-	cdSize32 := binary.LittleEndian.Uint32(eocd[12:16])
-	cdOff32 := binary.LittleEndian.Uint32(eocd[16:20])
+	totalEntries16 := binary.LittleEndian.Uint16(eocdBuf[10:12])
+	cdSize32 := binary.LittleEndian.Uint32(eocdBuf[12:16])
+	cdOff32 := binary.LittleEndian.Uint32(eocdBuf[16:20])
 
 	totalEntries := uint64(totalEntries16)
 	cdSize := uint64(cdSize32)
 	cdOff := uint64(cdOff32)
-	eocdPos := tailOff + int64(eocdIdx)
+	dirEndAnchor := eocdPos
 
-	// Match archive/zip ZIP64 activation: check ZIP64 EOCD Locator whenever
-	// any 32/16-bit sentinel is maxed out or a valid locator immediately precedes EOCD.
-	needZip64 := totalEntries16 == 0xffff || cdSize32 == 0xffffffff || cdOff32 == 0xffffffff
+	// Match Go stdlib archive/zip: check ZIP64 locator whenever present immediately
+	// before EOCD (or when any 16/32-bit sentinel is maxed).
+	hasZip64 := false
 	if eocdPos >= zip64LocatorLen {
 		var loc [zip64LocatorLen]byte
 		if _, err := r.ReadAt(loc[:], eocdPos-zip64LocatorLen); err == nil &&
@@ -95,16 +77,16 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 				var z64 [zip64EOCDMinLen]byte
 				if _, err := r.ReadAt(z64[:], int64(zip64Off)); err == nil &&
 					binary.LittleEndian.Uint32(z64[0:4]) == zip64EOCDSig {
+					hasZip64 = true
+					dirEndAnchor = int64(zip64Off)
 					totalEntries = binary.LittleEndian.Uint64(z64[32:40])
 					cdSize = binary.LittleEndian.Uint64(z64[40:48])
 					cdOff = binary.LittleEndian.Uint64(z64[48:56])
-					needZip64 = false
 				}
 			}
 		}
 	}
-	if needZip64 {
-		// Sentinel fields without a readable ZIP64 EOCD: reject if huge or let zip.NewReader error.
+	if !hasZip64 {
 		if totalEntries16 == 0xffff && uint64(maxEntries) < 0xffff {
 			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
 		}
@@ -120,35 +102,66 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 		return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", cdSize, maxCDBytes)
 	}
 
-	// Independently walk the actual Central Directory headers on disk so a
-	// spoofed EOCD claiming fewer entries cannot trick zip.NewReader into
-	// allocating unbounded []*zip.File records.
-	if cdSize == 0 || cdOff > uint64(size) {
-		return nil
-	}
-	cdEnd := uint64(size)
-	if cdSize <= uint64(size)-cdOff {
-		cdEnd = cdOff + cdSize
-	}
-	// Go's archive/zip handles SFX prefixes by shifting cdOff relative to eocdPos - cdSize.
-	if cdOff+cdSize < uint64(eocdPos) {
-		// Verify signature at declared cdOff first; if absent, try eocdPos - cdSize.
-		var sigBuf [4]byte
-		if _, err := r.ReadAt(sigBuf[:], int64(cdOff)); err != nil || binary.LittleEndian.Uint32(sigBuf[:]) != zipCDHeaderSig {
-			if uint64(eocdPos) >= cdSize {
-				altOff := uint64(eocdPos) - cdSize
-				if _, err := r.ReadAt(sigBuf[:], int64(altOff)); err == nil && binary.LittleEndian.Uint32(sigBuf[:]) == zipCDHeaderSig {
-					cdOff = altOff
-					cdEnd = uint64(eocdPos)
-				}
-			}
+	// Compute the exact Central Directory start offsets Go's archive/zip.NewReader
+	// will inspect: both the SFX-adjusted offset (dirEndAnchor - cdSize) and the
+	// raw declared cdOff if distinct. Walk until signature != PK\x01\x02 or EOF
+	// (NOT stopping early at self-reported cdSize) so spoofed cdSize or cdOff
+	// cannot hide extra records from pre-check.
+	candidates := make([]int64, 0, 2)
+	if cdSize <= uint64(dirEndAnchor) {
+		rs := dirEndAnchor - int64(cdSize)
+		if rs >= 0 && rs < size {
+			candidates = append(candidates, rs)
 		}
 	}
+	if cdOff < uint64(size) {
+		raw := int64(cdOff)
+		if len(candidates) == 0 || candidates[0] != raw {
+			candidates = append(candidates, raw)
+		}
+	}
+	for _, startOff := range candidates {
+		if err := walkZipCentralDirHeaders(r, startOff, size, maxEntries, maxCDBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
+func findZipEOCD(r io.ReaderAt, size int64) (int64, []byte, error) {
+	for _, win := range []int64{1024, zipMaxCommentLen + zipEOCDMinLen} {
+		searchLen := win
+		if searchLen > size {
+			searchLen = size
+		}
+		tailOff := size - searchLen
+		tail := make([]byte, searchLen)
+		if _, err := r.ReadAt(tail, tailOff); err != nil && !errors.Is(err, io.EOF) {
+			return -1, nil, fmt.Errorf("read zip end of central directory: %w", err)
+		}
+		for i := len(tail) - zipEOCDMinLen; i >= 0; i-- {
+			if binary.LittleEndian.Uint32(tail[i:i+4]) != zipEOCDSig {
+				continue
+			}
+			commentLen := int(binary.LittleEndian.Uint16(tail[i+20 : i+22]))
+			if i+zipEOCDMinLen+commentLen <= len(tail) {
+				return tailOff + int64(i), tail[i : i+zipEOCDMinLen], nil
+			}
+		}
+		if searchLen == size {
+			break
+		}
+	}
+	return -1, nil, nil
+}
+
+func walkZipCentralDirHeaders(r io.ReaderAt, startOff, size int64, maxEntries int, maxCDBytes uint64) error {
 	var hdr [zipCDHeaderLen]byte
-	pos := cdOff
+	pos := uint64(startOff)
+	fileSize := uint64(size)
+	var scannedBytes uint64
 	actual := 0
-	for pos <= cdEnd && cdEnd-pos >= zipCDHeaderLen {
+	for pos <= fileSize && fileSize-pos >= zipCDHeaderLen {
 		if _, err := r.ReadAt(hdr[:], int64(pos)); err != nil {
 			break
 		}
@@ -163,8 +176,12 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 		extraLen := uint64(binary.LittleEndian.Uint16(hdr[30:32]))
 		commentLen := uint64(binary.LittleEndian.Uint16(hdr[32:34]))
 		step := uint64(zipCDHeaderLen) + nameLen + extraLen + commentLen
-		if step > cdEnd-pos {
+		if step > fileSize-pos {
 			break
+		}
+		scannedBytes += step
+		if scannedBytes > maxCDBytes {
+			return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", scannedBytes, maxCDBytes)
 		}
 		pos += step
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -163,5 +165,55 @@ func TestFetchAssetWithFallbackCleansUpPartFilesOnFailure(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected zero leftover partial/temp files in %s, got %d entries", dir, len(entries))
+	}
+}
+
+type lockedCancelDownloader struct {
+	cancel context.CancelFunc
+	held   *os.File
+}
+
+func (d *lockedCancelDownloader) DownloadAndWait(_ context.Context, opts DownloadOptions) (string, error) {
+	// Keep .part open past retry exhaustion while cancelling ctx before mirror 2.
+	f, err := os.Create(opts.Dest + ".part")
+	if err == nil {
+		d.held = f
+	}
+	d.cancel()
+	return "", context.Canceled
+}
+
+func TestFetchAssetWithFallbackReportsCleanupErrorAfterCancel(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("open-handle sharing lock removal failure is Windows-specific")
+	}
+	oldRetries, oldDelay := attemptCleanupRetries, attemptCleanupBaseDelay
+	attemptCleanupRetries, attemptCleanupBaseDelay = 2, 5*time.Millisecond
+	defer func() {
+		attemptCleanupRetries, attemptCleanupBaseDelay = oldRetries, oldDelay
+	}()
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	dl := &lockedCancelDownloader{cancel: cancel}
+	defer func() {
+		if dl.held != nil {
+			_ = dl.held.Close()
+		}
+	}()
+	spec := AssetSpec{
+		Name:   "model.onnx",
+		SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Mirrors: []string{
+			"https://mirror1.example.test/model.onnx",
+			"https://mirror2.example.test/model.onnx",
+		},
+	}
+	_, err := FetchAssetWithFallback(ctx, dl, dir, spec, "")
+	if err == nil {
+		t.Fatal("expected error when download canceled and cleanup failed")
+	}
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("expected error to include both context.Canceled and cleanup failure, got: %v", err)
 	}
 }

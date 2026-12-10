@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,90 +126,39 @@ func execCommandArg0(fset *token.FileSet, call *ast.CallExpr) string {
 	return ""
 }
 
-func collectDeclaredNames(root ast.Node, fnType *ast.FuncType, recv *ast.FieldList) map[string]bool {
-	names := map[string]bool{}
-	addFields := func(fl *ast.FieldList) {
-		if fl == nil {
-			return
-		}
-		for _, f := range fl.List {
-			for _, n := range f.Names {
-				if n.Name != "" && n.Name != "_" {
-					names[n.Name] = true
-				}
-			}
-		}
-	}
-	addFields(recv)
-	if fnType != nil {
-		addFields(fnType.Params)
-		addFields(fnType.Results)
-	}
+// referencesSysProcAttr reports whether varName.SysProcAttr is accessed
+// anywhere in root (covering direct assignment, field writes, and pointer
+// aliases such as `p := cmd.SysProcAttr; p.HideWindow = false`).
+func referencesSysProcAttr(root ast.Node, varName string) bool {
+	found := false
 	ast.Inspect(root, func(n ast.Node) bool {
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			if x.Tok == token.DEFINE {
-				for _, lhs := range x.Lhs {
-					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-						names[id.Name] = true
-					}
-				}
-			}
-		case *ast.ValueSpec:
-			for _, id := range x.Names {
-				if id.Name != "_" {
-					names[id.Name] = true
-				}
-			}
-		case *ast.RangeStmt:
-			if x.Tok == token.DEFINE {
-				if id, ok := x.Key.(*ast.Ident); ok && id.Name != "_" {
-					names[id.Name] = true
-				}
-				if id, ok := x.Value.(*ast.Ident); ok && id.Name != "_" {
-					names[id.Name] = true
-				}
-			}
-		case *ast.FuncLit:
-			addFields(x.Type.Params)
-			addFields(x.Type.Results)
-		}
-		return true
-	})
-	return names
-}
-
-func mutatesSysProcAttr(root ast.Node, varName string) bool {
-	mutated := false
-	ast.Inspect(root, func(n ast.Node) bool {
-		if mutated {
+		if found {
 			return false
 		}
-		as, ok := n.(*ast.AssignStmt)
-		if !ok {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "SysProcAttr" {
 			return true
 		}
-		for _, lhs := range as.Lhs {
-			sel, ok := lhs.(*ast.SelectorExpr)
-			if !ok {
-				continue
-			}
-			// Matches v.SysProcAttr = ... or v.SysProcAttr.Field = ...
-			if sel.Sel.Name == "SysProcAttr" {
-				if id, ok := sel.X.(*ast.Ident); ok && id.Name == varName {
-					mutated = true
-					return false
-				}
-			} else if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "SysProcAttr" {
-				if id, ok := inner.X.(*ast.Ident); ok && id.Name == varName {
-					mutated = true
-					return false
-				}
-			}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == varName {
+			found = true
+			return false
 		}
 		return true
 	})
-	return mutated
+	return found
+}
+
+func addFieldNamesToMap(dst map[string]bool, fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, f := range fl.List {
+		for _, n := range f.Names {
+			if n.Name != "" && n.Name != "_" {
+				dst[n.Name] = true
+			}
+		}
+	}
 }
 
 // analyzeFileExecHideConsole enforces a strict, single-pass syntactic invariant
@@ -275,41 +225,175 @@ func analyzeFileExecHideConsole(
 	var issues []string
 
 	checkOwner := func(ownerName string, root ast.Node, fnType *ast.FuncType, recv *ast.FieldList) {
-		declared := collectDeclaredNames(root, fnType, recv)
-		// Map every safely-hidden *ast.CallExpr (single-assignment followed
-		// immediately by HideConsole(v) in the same block with no SysProcAttr mutation).
+		// Walk statements lexically so inner-block variable declarations only
+		// shadow imports within their own scope (never outer/sibling blocks).
 		safeCalls := map[*ast.CallExpr]bool{}
-		ast.Inspect(root, func(n ast.Node) bool {
-			var stmts []ast.Stmt
-			switch x := n.(type) {
-			case *ast.BlockStmt:
-				stmts = x.List
-			case *ast.CaseClause:
-				stmts = x.Body
-			case *ast.CommClause:
-				stmts = x.Body
-			default:
+		var walkStmtsLex func(stmts []ast.Stmt, shadowed map[string]bool)
+		var walkExprLex func(expr ast.Expr, shadowed map[string]bool)
+
+		walkExprLex = func(expr ast.Expr, shadowed map[string]bool) {
+			if expr == nil {
+				return
+			}
+			ast.Inspect(expr, func(n ast.Node) bool {
+				if lit, ok := n.(*ast.FuncLit); ok {
+					litSh := maps.Clone(shadowed)
+					addFieldNamesToMap(litSh, lit.Type.Params)
+					addFieldNamesToMap(litSh, lit.Type.Results)
+					walkStmtsLex(lit.Body.List, litSh)
+					return false
+				}
 				return true
-			}
+			})
+		}
+
+		walkStmtsLex = func(stmts []ast.Stmt, shadowed map[string]bool) {
 			for i, stmt := range stmts {
-				as, ok := stmt.(*ast.AssignStmt)
-				if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
-					continue
-				}
-				id, ok := as.Lhs[0].(*ast.Ident)
-				if !ok || id.Name == "_" {
-					continue
-				}
-				call, ok := isExecCmd(as.Rhs[0])
-				if !ok {
-					continue
-				}
-				if i+1 < len(stmts) && isValidImmediateHideStmt(stmts[i+1], id.Name, declared) && !mutatesSysProcAttr(root, id.Name) {
-					safeCalls[call] = true
+				switch st := stmt.(type) {
+				case *ast.LabeledStmt:
+					walkStmtsLex([]ast.Stmt{st.Stmt}, shadowed)
+				case *ast.AssignStmt:
+					if len(st.Lhs) == 1 && len(st.Rhs) == 1 {
+						if id, ok := st.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+							if call, ok := isExecCmd(st.Rhs[0]); ok && !shadowed[execAlias] {
+								nextSh := maps.Clone(shadowed)
+								if st.Tok == token.DEFINE {
+									nextSh[id.Name] = true
+								}
+								if i+1 < len(stmts) && isValidImmediateHideStmt(stmts[i+1], id.Name, nextSh) && !referencesSysProcAttr(root, id.Name) {
+									safeCalls[call] = true
+								}
+							}
+						}
+					}
+					for _, lhs := range st.Lhs {
+						walkExprLex(lhs, shadowed)
+					}
+					for _, rhs := range st.Rhs {
+						walkExprLex(rhs, shadowed)
+					}
+					if st.Tok == token.DEFINE {
+						for _, lhs := range st.Lhs {
+							if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+								shadowed[id.Name] = true
+							}
+						}
+					}
+				case *ast.DeclStmt:
+					if gd, ok := st.Decl.(*ast.GenDecl); ok {
+						for _, sp := range gd.Specs {
+							if vs, ok := sp.(*ast.ValueSpec); ok {
+								for _, val := range vs.Values {
+									walkExprLex(val, shadowed)
+								}
+								for _, name := range vs.Names {
+									if name.Name != "_" {
+										shadowed[name.Name] = true
+									}
+								}
+							}
+						}
+					}
+				case *ast.ExprStmt:
+					walkExprLex(st.X, shadowed)
+				case *ast.BlockStmt:
+					walkStmtsLex(st.List, maps.Clone(shadowed))
+				case *ast.IfStmt:
+					ifSh := maps.Clone(shadowed)
+					if st.Init != nil {
+						walkStmtsLex([]ast.Stmt{st.Init}, ifSh)
+					}
+					walkExprLex(st.Cond, ifSh)
+					walkStmtsLex(st.Body.List, maps.Clone(ifSh))
+					if st.Else != nil {
+						walkStmtsLex([]ast.Stmt{st.Else}, maps.Clone(ifSh))
+					}
+				case *ast.ForStmt:
+					forSh := maps.Clone(shadowed)
+					if st.Init != nil {
+						walkStmtsLex([]ast.Stmt{st.Init}, forSh)
+					}
+					walkExprLex(st.Cond, forSh)
+					if st.Post != nil {
+						walkStmtsLex([]ast.Stmt{st.Post}, forSh)
+					}
+					walkStmtsLex(st.Body.List, maps.Clone(forSh))
+				case *ast.RangeStmt:
+					walkExprLex(st.X, shadowed)
+					rSh := maps.Clone(shadowed)
+					if st.Tok == token.DEFINE {
+						if id, ok := st.Key.(*ast.Ident); ok && id.Name != "_" {
+							rSh[id.Name] = true
+						}
+						if id, ok := st.Value.(*ast.Ident); ok && id.Name != "_" {
+							rSh[id.Name] = true
+						}
+					}
+					walkStmtsLex(st.Body.List, rSh)
+				case *ast.SwitchStmt:
+					swSh := maps.Clone(shadowed)
+					if st.Init != nil {
+						walkStmtsLex([]ast.Stmt{st.Init}, swSh)
+					}
+					walkExprLex(st.Tag, swSh)
+					for _, cl := range st.Body.List {
+						if cc, ok := cl.(*ast.CaseClause); ok {
+							for _, e := range cc.List {
+								walkExprLex(e, swSh)
+							}
+							walkStmtsLex(cc.Body, maps.Clone(swSh))
+						}
+					}
+				case *ast.TypeSwitchStmt:
+					swSh := maps.Clone(shadowed)
+					if st.Init != nil {
+						walkStmtsLex([]ast.Stmt{st.Init}, swSh)
+					}
+					if st.Assign != nil {
+						walkStmtsLex([]ast.Stmt{st.Assign}, swSh)
+					}
+					for _, cl := range st.Body.List {
+						if cc, ok := cl.(*ast.CaseClause); ok {
+							walkStmtsLex(cc.Body, maps.Clone(swSh))
+						}
+					}
+				case *ast.SelectStmt:
+					for _, cl := range st.Body.List {
+						if cc, ok := cl.(*ast.CommClause); ok {
+							cSh := maps.Clone(shadowed)
+							if cc.Comm != nil {
+								walkStmtsLex([]ast.Stmt{cc.Comm}, cSh)
+							}
+							walkStmtsLex(cc.Body, cSh)
+						}
+					}
+				case *ast.ReturnStmt:
+					for _, r := range st.Results {
+						walkExprLex(r, shadowed)
+					}
+				case *ast.DeferStmt:
+					walkExprLex(st.Call, shadowed)
+				case *ast.GoStmt:
+					walkExprLex(st.Call, shadowed)
+				case *ast.SendStmt:
+					walkExprLex(st.Chan, shadowed)
+					walkExprLex(st.Value, shadowed)
 				}
 			}
-			return true
-		})
+		}
+
+		initSh := map[string]bool{}
+		addFieldNamesToMap(initSh, recv)
+		if fnType != nil {
+			addFieldNamesToMap(initSh, fnType.Params)
+			addFieldNamesToMap(initSh, fnType.Results)
+		}
+		switch r := root.(type) {
+		case *ast.BlockStmt:
+			walkStmtsLex(r.List, initSh)
+		case ast.Expr:
+			walkExprLex(r, initSh)
+		}
 
 		// Single deterministic pass over all exec.Command* calls assigns unique indices.
 		callSeq := 0
@@ -464,6 +548,31 @@ type fake struct{}
 func (fake) HideConsole(*exec.Cmd) {}
 func f(host fake) { cmd := exec.Command("a"); host.HideConsole(cmd); _ = cmd.Run() }`,
 			wantIssues: true,
+		},
+		{
+			name: "pointer_alias_SysProcAttr_mutation_rejected",
+			src: `package p
+import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
+func f() {
+	cmd := exec.Command("a")
+	host.HideConsole(cmd)
+	p := cmd.SysProcAttr
+	p.HideWindow = false
+	_ = cmd.Run()
+}`,
+			wantIssues: true,
+		},
+		{
+			name: "unrelated_inner_host_var_does_not_shadow_outer_HideConsole",
+			src: `package p
+import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
+func f(ok bool) {
+	if ok { host := "127.0.0.1"; _ = host }
+	cmd := exec.Command("a")
+	host.HideConsole(cmd)
+	_ = cmd.Run()
+}`,
+			wantIssues: false,
 		},
 	}
 	for _, tc := range cases {

@@ -277,31 +277,39 @@ func removeExistingTarget(root *os.Root, rel string) (os.FileInfo, error) {
 // out of a wider extraction staging root must call this on the moved directory
 // before publishing it.
 func VerifyContainedSymlinks(dir string) error {
-	rootInfo, err := os.Lstat(dir)
+	// Clean trailing separators so POSIX Lstat inspects the directory entry
+	// itself rather than following a trailing-slash symlink.
+	cleanDir := filepath.Clean(dir)
+	rootInfo, err := os.Lstat(cleanDir)
 	if err != nil {
 		return fmt.Errorf("stat verification root: %w", err)
 	}
 	if rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !rootInfo.IsDir() {
 		return fmt.Errorf("verification root %s is a symlink, reparse point, or non-directory", dir)
 	}
-	root, err := os.OpenRoot(dir)
+	root, err := os.OpenRoot(cleanDir)
 	if err != nil {
 		return fmt.Errorf("open verification root: %w", err)
 	}
 	defer root.Close()
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat opened verification root: %w", err)
+	}
+	if !os.SameFile(rootInfo, openedInfo) {
+		return fmt.Errorf("verification root %s changed while opening", dir)
+	}
+	// Walk the opened root handle directly (root.FS()) so directory traversal
+	// never re-opens dir by path.
 	var totalExpansions int
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if p == dir {
+		if rel == "." {
 			return nil
 		}
-		relNative, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(relNative)
+		relNative := filepath.FromSlash(rel)
 		info, err := root.Lstat(relNative)
 		if err != nil {
 			return err

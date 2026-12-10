@@ -163,6 +163,17 @@ func appendEllipsisWithinWidth(u16 []uint16, ellipsis string, maxW int32, fitFn 
 			return string(utf16.Decode(cand))
 		}
 	}
+	fitEll := fitFn(ellU16, maxW)
+	if fitEll <= 0 {
+		return ""
+	}
+	if fitEll < len(ellU16) {
+		fitEll = avoidSurrogateSplit(ellU16, fitEll)
+		if fitEll > len(ellU16) {
+			fitEll = len(ellU16)
+		}
+		return string(utf16.Decode(ellU16[:fitEll]))
+	}
 	return ellipsis
 }
 

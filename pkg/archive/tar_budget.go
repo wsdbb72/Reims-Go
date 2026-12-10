@@ -2,16 +2,18 @@ package archive
 
 import (
 	"archive/tar"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
 
 const (
 	tarBlockSize       = 512
-	maxPAXInspectBytes = 64 << 10
+	maxPAXInspectBytes = 1 << 20 // matches Go stdlib archive/tar.maxSpecialFileSize (1 MiB)
 )
 
 type tarHeaderState int
@@ -67,6 +69,9 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 	for len(data) > 0 {
 		switch c.state {
 		case tarStateSkipBytes:
+			if c.skipRem < 0 {
+				return errors.New("invalid tar physical frame length")
+			}
 			take := int64(len(data))
 			if take > c.skipRem {
 				take = c.skipRem
@@ -84,20 +89,7 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				if take > remData {
 					take = remData
 				}
-				if int64(len(c.paxBuf))+take <= maxPAXInspectBytes {
-					c.paxBuf = append(c.paxBuf, data[:take]...)
-				} else {
-					// PAX record larger than inspection cap; skip remaining bytes.
-					c.skipRem = (remData - take) + c.paxPadRem
-					data = data[take:]
-					c.paxBuf = nil
-					if c.skipRem > 0 {
-						c.state = tarStateSkipBytes
-					} else {
-						c.state = tarStateReadHeader
-					}
-					continue
-				}
+				c.paxBuf = append(c.paxBuf, data[:take]...)
 				data = data[take:]
 				if int64(len(c.paxBuf)) < c.paxSize {
 					continue
@@ -133,7 +125,11 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				continue
 			}
 			if c.pendingPhys > 0 {
-				c.skipRem = roundUpTarBlock(c.pendingPhys)
+				padded, err := roundUpTarBlock(c.pendingPhys)
+				if err != nil {
+					return err
+				}
+				c.skipRem = padded
 				c.state = tarStateSkipBytes
 			} else {
 				c.state = tarStateReadHeader
@@ -175,18 +171,35 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 	}
 	switch tf {
 	case tar.TypeXHeader:
+		// Match archive/tar: each local PAX header replaces any previous pending local PAX map.
+		c.hasPAXSize = false
+		c.pendingPAXSize = 0
+		if rawSize > maxPAXInspectBytes {
+			return fmt.Errorf("tar PAX header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
+		}
 		if rawSize == 0 {
 			c.state = tarStateReadHeader
 			return nil
 		}
+		padded, err := roundUpTarBlock(rawSize)
+		if err != nil {
+			return err
+		}
 		c.paxSize = rawSize
-		c.paxPadRem = roundUpTarBlock(rawSize) - rawSize
+		c.paxPadRem = padded - rawSize
 		c.paxBuf = c.paxBuf[:0]
 		c.state = tarStateReadPAXPayload
 		return nil
 	case tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+		if rawSize > maxPAXInspectBytes {
+			return fmt.Errorf("tar metadata header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
+		}
 		if rawSize > 0 {
-			c.skipRem = roundUpTarBlock(rawSize)
+			padded, err := roundUpTarBlock(rawSize)
+			if err != nil {
+				return err
+			}
+			c.skipRem = padded
 			c.state = tarStateSkipBytes
 		} else {
 			c.state = tarStateReadHeader
@@ -210,7 +223,11 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 			return nil
 		}
 		if phys > 0 {
-			c.skipRem = roundUpTarBlock(phys)
+			padded, err := roundUpTarBlock(phys)
+			if err != nil {
+				return err
+			}
+			c.skipRem = padded
 			c.state = tarStateSkipBytes
 		} else {
 			c.state = tarStateReadHeader
@@ -224,7 +241,11 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		c.hasPAXSize = false
 		c.pendingPAXSize = 0
 		if phys > 0 {
-			c.skipRem = roundUpTarBlock(phys)
+			padded, err := roundUpTarBlock(phys)
+			if err != nil {
+				return err
+			}
+			c.skipRem = padded
 			c.state = tarStateSkipBytes
 		} else {
 			c.state = tarStateReadHeader
@@ -233,15 +254,21 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 	}
 }
 
-func roundUpTarBlock(n int64) int64 {
-	if n <= 0 {
-		return 0
+func roundUpTarBlock(n int64) (int64, error) {
+	if n < 0 {
+		return 0, errors.New("negative tar entry size")
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	if n > math.MaxInt64-(tarBlockSize-1) {
+		return 0, errors.New("tar entry physical size overflow")
 	}
 	rem := n % tarBlockSize
 	if rem == 0 {
-		return n
+		return n, nil
 	}
-	return n + (tarBlockSize - rem)
+	return n + (tarBlockSize - rem), nil
 }
 
 func isAllZeroBlock(b []byte) bool {
@@ -254,8 +281,7 @@ func isAllZeroBlock(b []byte) bool {
 }
 
 // parseTarHeaderSize matches archive/tar's numeric parsing (combined space/NUL
-// cutset and GNU base-256 encoding) so physical framing stays in lockstep with
-// archive/tar.Reader.
+// trim, truncation at first embedded NUL, and GNU base-256 encoding).
 func parseTarHeaderSize(field []byte) (int64, error) {
 	if len(field) == 0 {
 		return 0, nil
@@ -273,13 +299,17 @@ func parseTarHeaderSize(field []byte) (int64, error) {
 		}
 		return int64(val), nil
 	}
-	s := strings.Trim(string(field), " \x00")
-	if s == "" {
+	b := bytes.Trim(field, " \x00")
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	b = bytes.TrimRight(b, " ")
+	if len(b) == 0 {
 		return 0, nil
 	}
-	v, err := strconv.ParseInt(s, 8, 64)
+	v, err := strconv.ParseInt(string(b), 8, 64)
 	if err != nil || v < 0 {
-		return 0, fmt.Errorf("invalid tar header size %q", s)
+		return 0, fmt.Errorf("invalid tar header size %q", string(b))
 	}
 	return v, nil
 }
