@@ -216,9 +216,9 @@ func GuestAgentScript() []byte {
 		"__REIMS_AGENT_VERSION__", strconv.Itoa(CurrentAgentVersion),
 		"__REIMS_FILE_SYNC_AND_DROP__", fileSyncAndDrop,
 	)
-	joined := normalizeLF(rawGuestAgentCommon) +
-		normalizeLF(rawGuestAgentMounts) +
-		normalizeLF(rawGuestAgentClipboard) +
+	joined := normalizeLF(rawGuestAgentCommon) + "\n" +
+		normalizeLF(rawGuestAgentMounts) + "\n" +
+		normalizeLF(rawGuestAgentClipboard) + "\n" +
 		normalizeLF(rawGuestAgentMain)
 	return []byte(replacer.Replace(joined))
 }

@@ -12,7 +12,7 @@ import (
 
 const maxInlineScriptLines = 80
 
-func evalConstStringExpr(expr ast.Expr) (string, bool) {
+func evalConstStringExpr(expr ast.Expr, consts map[string]string, visiting map[string]bool) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind != token.STRING {
@@ -23,21 +23,80 @@ func evalConstStringExpr(expr ast.Expr) (string, bool) {
 			return "", false
 		}
 		return val, true
+	case *ast.Ident:
+		if consts == nil || visiting[e.Name] {
+			return "", false
+		}
+		v, ok := consts[e.Name]
+		return v, ok
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
 			return "", false
 		}
-		left, ok1 := evalConstStringExpr(e.X)
-		right, ok2 := evalConstStringExpr(e.Y)
+		left, ok1 := evalConstStringExpr(e.X, consts, visiting)
+		right, ok2 := evalConstStringExpr(e.Y, consts, visiting)
 		if ok1 && ok2 {
 			return left + right, true
 		}
 		return "", false
 	case *ast.ParenExpr:
-		return evalConstStringExpr(e.X)
+		return evalConstStringExpr(e.X, consts, visiting)
 	default:
 		return "", false
 	}
+}
+
+func collectPackageStringConsts(all []source) map[string]map[string]string {
+	rawExprs := map[string]map[string]ast.Expr{}
+	for _, s := range all {
+		if s.isTest() || isGeneratedGoSource(s) || strings.HasPrefix(s.rel, "scripts/") {
+			continue
+		}
+		dir := s.dir()
+		for _, decl := range s.file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				vs, ok := sp.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if rawExprs[dir] == nil {
+						rawExprs[dir] = map[string]ast.Expr{}
+					}
+					rawExprs[dir][name.Name] = vs.Values[i]
+				}
+			}
+		}
+	}
+	resolved := map[string]map[string]string{}
+	for dir, exprMap := range rawExprs {
+		vals := map[string]string{}
+		// Iteratively resolve constant references within the same package.
+		for pass := 0; pass < 8; pass++ {
+			progress := false
+			for name, ex := range exprMap {
+				if _, done := vals[name]; done {
+					continue
+				}
+				if v, ok := evalConstStringExpr(ex, vals, map[string]bool{name: true}); ok {
+					vals[name] = v
+					progress = true
+				}
+			}
+			if !progress {
+				break
+			}
+		}
+		resolved[dir] = vals
+	}
+	return resolved
 }
 
 func looksLikeInlineScript(body string) bool {
@@ -45,14 +104,34 @@ func looksLikeInlineScript(body string) bool {
 	if strings.HasPrefix(trimmed, "#!/bin/") || strings.HasPrefix(trimmed, "#!/usr/bin/") {
 		return true
 	}
-	// Distinct script-language indicators (non-overlapping so "set -eu" cannot
-	// double-count).
-	hasSetFlag := strings.Contains(body, "\nset -e") || strings.Contains(body, "\nset -u") || strings.Contains(body, "\nset -o ")
-	hasShebang := strings.Contains(body, "\n#!/bin/") || strings.Contains(body, "\n#!/usr/bin/")
-	hasPowerShell := strings.Contains(body, "$ErrorActionPreference") || strings.Contains(body, "param(")
-	hasShellFn := strings.Contains(body, "() {\n") || strings.Contains(body, "() (\n")
-	hasShellCtrl := strings.Contains(body, "\nif [") || strings.Contains(body, "\nfor ") || strings.Contains(body, "\nwhile ") || strings.Contains(body, "\ncase ")
-
+	var (
+		hasShebang    bool
+		hasSetFlag    bool
+		hasPowerShell bool
+		hasShellFn    bool
+		hasShellCtrl  bool
+	)
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#!/bin/") || strings.HasPrefix(line, "#!/usr/bin/") {
+			hasShebang = true
+		}
+		if strings.HasPrefix(line, "set -e") || strings.HasPrefix(line, "set -u") || strings.HasPrefix(line, "set -o ") {
+			hasSetFlag = true
+		}
+		if strings.Contains(line, "$ErrorActionPreference") || strings.HasPrefix(line, "param(") {
+			hasPowerShell = true
+		}
+		if strings.HasSuffix(line, "() {") || strings.HasSuffix(line, "() (") {
+			hasShellFn = true
+		}
+		if strings.HasPrefix(line, "if [") || strings.HasPrefix(line, "for ") || strings.HasPrefix(line, "while ") || strings.HasPrefix(line, "case ") {
+			hasShellCtrl = true
+		}
+	}
 	score := 0
 	if hasShebang {
 		score += 2
@@ -73,16 +152,18 @@ func looksLikeInlineScript(body string) bool {
 }
 
 // TestNoLargeInlineScripts rejects large executable shell/script string
-// expressions (> 80 lines, including concatenated literals and escaped strings)
-// in production Go files, and enforces the 750-line D1 stop line on standalone
-// embedded script files under internal/.
+// expressions (> 80 lines, including concatenated literals, named package
+// constants, and escaped strings) in production Go files, and enforces the
+// 750-line D1 stop line on standalone embedded script files under internal/.
 func TestNoLargeInlineScripts(t *testing.T) {
-	for _, s := range sources(t) {
+	all := sources(t)
+	pkgConsts := collectPackageStringConsts(all)
+
+	for _, s := range all {
 		if s.isTest() || isGeneratedGoSource(s) || strings.HasPrefix(s.rel, "scripts/") {
 			continue
 		}
-		// Track visited sub-expressions so concatenated binary expressions are
-		// evaluated once at their outermost node.
+		consts := pkgConsts[s.dir()]
 		visited := map[ast.Node]bool{}
 		ast.Inspect(s.file, func(n ast.Node) bool {
 			if n == nil || visited[n] {
@@ -93,7 +174,7 @@ func TestNoLargeInlineScripts(t *testing.T) {
 				if e.Op != token.ADD {
 					return true
 				}
-				if body, ok := evalConstStringExpr(e); ok {
+				if body, ok := evalConstStringExpr(e, consts, nil); ok {
 					ast.Inspect(e, func(sub ast.Node) bool {
 						if sub != nil {
 							visited[sub] = true

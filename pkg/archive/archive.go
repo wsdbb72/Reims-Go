@@ -20,7 +20,8 @@ import (
 
 const (
 	// DefaultMaxEntries caps total scanned archive entries (including
-	// directories, skipped entries, and links) when Options.MaxEntries <= 0.
+	// directories, metadata headers, skipped entries, and links) when
+	// Options.MaxEntries <= 0.
 	DefaultMaxEntries = 10000
 	// DefaultMaxFiles caps extracted regular/link entries when Options.MaxFiles <= 0.
 	DefaultMaxFiles = 10000
@@ -29,7 +30,8 @@ const (
 	// DefaultMaxTotalBytes caps cumulative extracted bytes when Options.MaxTotalBytes <= 0.
 	DefaultMaxTotalBytes int64 = 8 << 30
 	// DefaultMaxDecodedBytes caps total decoded stream bytes read from a tar
-	// stream (including headers and skipped entries) when Options.MaxDecodedBytes <= 0.
+	// stream (including headers, skipped entries, and trailing padding) when
+	// Options.MaxDecodedBytes <= 0.
 	DefaultMaxDecodedBytes int64 = 8 << 30
 )
 
@@ -236,6 +238,12 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 	budget := &decodeBudgetReader{r: r, remaining: opts.MaxDecodedBytes}
 	tr := tar.NewReader(budget)
 
+	// Track regular files written by this extraction invocation (and their
+	// os.FileInfo identity) so hardlinks and Windows symlink copy fallbacks
+	// cannot reference pre-existing files outside this archive.
+	extractedFiles := map[string]os.FileInfo{}
+	symlinks := map[string]string{}
+
 	var (
 		entryCount   int
 		fileCount    int
@@ -252,14 +260,16 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 			}
 			return fmt.Errorf("read tar entry: %w", err)
 		}
-		switch hdr.Typeflag {
-		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
-			continue
-		}
 
+		// Count every header returned by tar.Reader (including PAX/GNU headers
+		// and directories) against MaxEntries.
 		entryCount++
 		if entryCount > opts.MaxEntries {
 			return fmt.Errorf("tar archive exceeds maximum entry count (%d)", opts.MaxEntries)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+			continue
 		}
 
 		cleanRel, isRoot, err := sanitizeRelPath(hdr.Name, "tar")
@@ -315,6 +325,10 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				return fmt.Errorf("extract %s: %w", hdr.Name, werr)
 			}
 			totalWritten += n
+			delete(symlinks, outRel)
+			if st, serr := root.Lstat(filepath.FromSlash(outRel)); serr == nil && st.Mode().IsRegular() {
+				extractedFiles[outRel] = st
+			}
 			if opts.OnFile != nil {
 				absPath := filepath.Join(cleanDest, filepath.FromSlash(outRel))
 				if err := opts.OnFile(outRel, absPath, n, sumHex); err != nil {
@@ -336,12 +350,8 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 			if err != nil || linkIsRoot {
 				return fmt.Errorf("illegal tar hardlink target %q for %s", hdr.Linkname, hdr.Name)
 			}
-			if err := verifyNoSymlinkChain(root, linkRel, hdr.Linkname); err != nil {
+			if err := verifyExtractedRegularFile(root, linkRel, extractedFiles); err != nil {
 				return fmt.Errorf("illegal tar hardlink target %q for %s: %w", hdr.Linkname, hdr.Name, err)
-			}
-			linkInfo, err := root.Lstat(filepath.FromSlash(linkRel))
-			if err != nil || !linkInfo.Mode().IsRegular() {
-				return fmt.Errorf("illegal tar hardlink target %q for %s: target must be an extracted regular file", hdr.Linkname, hdr.Name)
 			}
 			if dir := path.Dir(cleanRel); dir != "." {
 				if err := mkdirAllNoSymlink(root, dir, hdr.Name); err != nil {
@@ -349,8 +359,13 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				}
 			}
 			_ = root.Remove(filepath.FromSlash(cleanRel))
+			delete(symlinks, cleanRel)
+			delete(extractedFiles, cleanRel)
 			if err := root.Link(filepath.FromSlash(linkRel), filepath.FromSlash(cleanRel)); err != nil {
 				return fmt.Errorf("create hardlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
+			}
+			if st, serr := root.Lstat(filepath.FromSlash(cleanRel)); serr == nil && st.Mode().IsRegular() {
+				extractedFiles[cleanRel] = st
 			}
 		case tar.TypeSymlink:
 			if !opts.AllowSymlinks {
@@ -373,15 +388,20 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				return fmt.Errorf("illegal tar symlink target %q for %s: %w", hdr.Linkname, hdr.Name, err)
 			}
 			_ = root.Remove(filepath.FromSlash(cleanRel))
+			delete(symlinks, cleanRel)
+			delete(extractedFiles, cleanRel)
 			if err := root.Symlink(filepath.FromSlash(normLink), filepath.FromSlash(cleanRel)); err != nil {
 				// Windows without Developer Mode or admin rights denies os.Symlink;
 				// fall back to bounded root-confined copying only when the final
-				// target resolves inside root to an already-extracted regular file.
+				// target resolves inside root to a regular file extracted by this archive.
 				if runtime.GOOS == "windows" {
 					remaining := opts.MaxTotalBytes - totalWritten
-					n, sumHex, copyErr := copyRegularFromRoot(root, resolvedRel, cleanRel, opts.MaxFileBytes, remaining, opts.OnFile != nil)
+					n, sumHex, copyErr := copyExtractedRegularFromRoot(root, resolvedRel, cleanRel, extractedFiles, opts.MaxFileBytes, remaining, opts.OnFile != nil)
 					if copyErr == nil {
 						totalWritten += n
+						if st, serr := root.Lstat(filepath.FromSlash(cleanRel)); serr == nil && st.Mode().IsRegular() {
+							extractedFiles[cleanRel] = st
+						}
 						if opts.OnFile != nil {
 							absPath := filepath.Join(cleanDest, filepath.FromSlash(cleanRel))
 							if err := opts.OnFile(cleanRel, absPath, n, sumHex); err != nil {
@@ -393,9 +413,29 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				}
 				return fmt.Errorf("create symlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
 			}
+			symlinks[cleanRel] = normLink
+			// Re-verify all previously created symlinks so a newly extracted
+			// symlink cannot turn an earlier forward-referencing symlink into
+			// an out-of-root escape.
+			for prevRel, prevTarget := range symlinks {
+				if _, _, rerr := validateRelativeSymlink(root, prevRel, prevTarget); rerr != nil {
+					_ = root.Remove(filepath.FromSlash(cleanRel))
+					delete(symlinks, cleanRel)
+					return fmt.Errorf("illegal tar symlink chain via %s (%s -> %s): %w", hdr.Name, prevRel, prevTarget, rerr)
+				}
+			}
 		default:
 			return fmt.Errorf("unsupported tar entry type %q for %s", hdr.Typeflag, hdr.Name)
 		}
+	}
+
+	// Drain any trailing bytes after tar EOF markers through the same decoded
+	// byte budget so compressed streams cannot hide unbounded payloads past EOF.
+	if _, err := io.Copy(io.Discard, budget); err != nil {
+		if budget.exceeded {
+			return errors.New("tar archive exceeds maximum decoded byte budget")
+		}
+		return fmt.Errorf("read trailing tar stream: %w", err)
 	}
 	return nil
 }
@@ -438,10 +478,15 @@ func validatePathSegment(seg string) error {
 	if dot := strings.IndexByte(base, '.'); dot >= 0 {
 		base = base[:dot]
 	}
-	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+	// Windows ignores trailing spaces before an extension when matching device names.
+	base = strings.TrimRight(base, " ")
+	upper := strings.ToUpper(base)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"COM¹", "COM²", "COM³",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"LPT¹", "LPT²", "LPT³":
 		return fmt.Errorf("reserved device name %q", seg)
 	}
 	return nil
@@ -476,7 +521,6 @@ func mkdirAllNoSymlink(root *os.Root, dirRel, entryName string) error {
 			return err
 		}
 		if err := root.Mkdir(native, 0o755); err != nil {
-			// Handle benign race if created concurrently; re-verify with Lstat.
 			if info2, err2 := root.Lstat(native); err2 == nil && info2.IsDir() && info2.Mode()&os.ModeSymlink == 0 {
 				continue
 			}
@@ -486,9 +530,11 @@ func mkdirAllNoSymlink(root *os.Root, dirRel, entryName string) error {
 	return nil
 }
 
-// verifyNoSymlinkChain verifies that no ancestor (and not the leaf itself) of
-// rel inside root is a symlink.
-func verifyNoSymlinkChain(root *os.Root, rel, label string) error {
+func verifyExtractedRegularFile(root *os.Root, rel string, extracted map[string]os.FileInfo) error {
+	recorded, ok := extracted[rel]
+	if !ok {
+		return errors.New("target was not extracted by this archive")
+	}
 	parts := strings.Split(rel, "/")
 	cur := ""
 	for _, part := range parts {
@@ -502,16 +548,24 @@ func verifyNoSymlinkChain(root *os.Root, rel, label string) error {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink component in %s", label)
+			return errors.New("symlink component in target path")
 		}
+	}
+	info, err := root.Lstat(filepath.FromSlash(rel))
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(recorded, info) {
+		return errors.New("target is not the regular file extracted by this archive")
 	}
 	return nil
 }
 
-// validateRelativeSymlink verifies that linkname is relative, has valid path
-// segments, stays inside root lexically, and does not follow an existing
-// symlink chain out of root. Returns normalized slash linkname and final
-// root-relative target path.
+const maxSymlinkResolveDepth = 16
+
+// validateRelativeSymlink verifies rawTarget in real filesystem segment order
+// (without collapsing `..` before resolving preceding symlinks), enforcing root
+// containment at every `..` step and across multi-hop symlink chains.
 func validateRelativeSymlink(root *os.Root, linkRel, rawTarget string) (normLink, resolvedRel string, err error) {
 	if strings.ContainsRune(rawTarget, '\x00') {
 		return "", "", errors.New("NUL byte in symlink target")
@@ -520,76 +574,71 @@ func validateRelativeSymlink(root *os.Root, linkRel, rawTarget string) (normLink
 	if norm == "" || strings.HasPrefix(norm, "/") || filepath.IsAbs(rawTarget) || filepath.VolumeName(rawTarget) != "" || filepath.VolumeName(norm) != "" || strings.Contains(norm, ":") {
 		return "", "", errors.New("absolute or volume-qualified symlink target")
 	}
-	parent := path.Dir(linkRel)
-	joined := norm
-	if parent != "." {
-		joined = parent + "/" + norm
+	var startDir []string
+	if parent := path.Dir(linkRel); parent != "." && parent != "" {
+		startDir = strings.Split(parent, "/")
 	}
-	resolved := path.Clean(joined)
-	if resolved == "." || resolved == ".." || strings.HasPrefix(resolved, "../") {
-		return "", "", errors.New("symlink target escapes root")
-	}
-	for _, seg := range strings.Split(resolved, "/") {
-		if err := validatePathSegment(seg); err != nil {
-			return "", "", err
-		}
-	}
-	// Resolve any already-extracted symlinks along the target path to block
-	// multi-hop symlink escapes (e.g. a/b -> .. , a/c -> b/../etc/passwd).
-	finalRel, err := resolveExistingSymlinksWithinRoot(root, resolved, 0)
+	finalParts, err := resolveSymlinkSegments(root, startDir, strings.Split(norm, "/"), 0)
 	if err != nil {
 		return "", "", err
 	}
-	return norm, finalRel, nil
+	if len(finalParts) == 0 {
+		return "", "", errors.New("symlink target resolves to extraction root")
+	}
+	return norm, strings.Join(finalParts, "/"), nil
 }
 
-const maxSymlinkResolveDepth = 16
-
-func resolveExistingSymlinksWithinRoot(root *os.Root, rel string, depth int) (string, error) {
+func resolveSymlinkSegments(root *os.Root, base []string, segs []string, depth int) ([]string, error) {
 	if depth > maxSymlinkResolveDepth {
-		return "", errors.New("symlink resolution loop")
+		return nil, errors.New("symlink resolution loop")
 	}
-	parts := strings.Split(rel, "/")
-	cur := ""
-	for i, part := range parts {
-		if cur == "" {
-			cur = part
-		} else {
-			cur += "/" + part
+	cur := append([]string(nil), base...)
+	for _, seg := range segs {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(cur) == 0 {
+				return nil, errors.New("symlink target escapes root")
+			}
+			cur = cur[:len(cur)-1]
+			continue
 		}
-		info, err := root.Lstat(filepath.FromSlash(cur))
+		if err := validatePathSegment(seg); err != nil {
+			return nil, err
+		}
+		cur = append(cur, seg)
+		rel := strings.Join(cur, "/")
+		info, err := root.Lstat(filepath.FromSlash(rel))
 		if errors.Is(err, os.ErrNotExist) {
-			// Target does not exist yet; remaining lexical path already validated inside root.
-			return rel, nil
+			// Segment does not exist on disk yet; keep cur and continue checking
+			// subsequent segments (including any `..` steps) in order.
+			continue
 		}
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			linkDest, err := root.Readlink(filepath.FromSlash(cur))
+			linkDest, err := root.Readlink(filepath.FromSlash(rel))
 			if err != nil {
-				return "", err
+				return nil, err
+			}
+			if strings.ContainsRune(linkDest, '\x00') {
+				return nil, errors.New("NUL byte in symlink chain")
 			}
 			linkNorm := strings.ReplaceAll(linkDest, "\\", "/")
-			if linkNorm == "" || strings.HasPrefix(linkNorm, "/") || filepath.IsAbs(linkDest) || strings.Contains(linkNorm, ":") {
-				return "", errors.New("symlink chain escapes root")
+			if linkNorm == "" || strings.HasPrefix(linkNorm, "/") || filepath.IsAbs(linkDest) || filepath.VolumeName(linkDest) != "" || filepath.VolumeName(linkNorm) != "" || strings.Contains(linkNorm, ":") {
+				return nil, errors.New("symlink chain escapes root")
 			}
-			curParent := path.Dir(cur)
-			nextPath := linkNorm
-			if curParent != "." {
-				nextPath = curParent + "/" + linkNorm
+			parent := cur[:len(cur)-1]
+			expanded, err := resolveSymlinkSegments(root, parent, strings.Split(linkNorm, "/"), depth+1)
+			if err != nil {
+				return nil, err
 			}
-			if i+1 < len(parts) {
-				nextPath += "/" + strings.Join(parts[i+1:], "/")
-			}
-			nextClean := path.Clean(nextPath)
-			if nextClean == "." || nextClean == ".." || strings.HasPrefix(nextClean, "../") {
-				return "", errors.New("symlink chain escapes root")
-			}
-			return resolveExistingSymlinksWithinRoot(root, nextClean, depth+1)
+			cur = expanded
 		}
 	}
-	return rel, nil
+	return cur, nil
 }
 
 func writeBoundedFile(root *os.Root, rel string, r io.Reader, mode os.FileMode, maxFileBytes, remainingTotal int64, computeHash bool) (int64, string, error) {
@@ -603,7 +652,6 @@ func writeBoundedFile(root *os.Root, rel string, r io.Reader, mode os.FileMode, 
 		cappedByTotal = true
 	}
 	native := filepath.FromSlash(rel)
-	// Never follow a pre-existing symlink at target path.
 	if info, err := root.Lstat(native); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
 			if err := root.Remove(native); err != nil {
@@ -647,20 +695,18 @@ func writeBoundedFile(root *os.Root, rel string, r io.Reader, mode os.FileMode, 
 	return n, "", nil
 }
 
-func copyRegularFromRoot(root *os.Root, srcRel, dstRel string, maxFileBytes, remainingTotal int64, computeHash bool) (int64, string, error) {
-	finalSrc, err := resolveExistingSymlinksWithinRoot(root, srcRel, 0)
-	if err != nil {
+func copyExtractedRegularFromRoot(root *os.Root, srcRel, dstRel string, extracted map[string]os.FileInfo, maxFileBytes, remainingTotal int64, computeHash bool) (int64, string, error) {
+	if err := verifyExtractedRegularFile(root, srcRel, extracted); err != nil {
 		return 0, "", err
 	}
-	nativeSrc := filepath.FromSlash(finalSrc)
-	info, err := root.Lstat(nativeSrc)
-	if err != nil || !info.Mode().IsRegular() {
-		return 0, "", errors.New("not a regular file")
-	}
-	in, err := root.Open(nativeSrc)
+	in, err := root.Open(filepath.FromSlash(srcRel))
 	if err != nil {
 		return 0, "", err
 	}
 	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, "", errors.New("not a regular file")
+	}
 	return writeBoundedFile(root, dstRel, in, (info.Mode()&0o777)|0o600, maxFileBytes, remainingTotal, computeHash)
 }

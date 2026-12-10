@@ -246,14 +246,21 @@ func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {
 	}
 	if err := os.Rename(stagedPath, finalDest); err != nil {
 		if backupPath != "" {
-			_ = os.Rename(backupPath, finalDest)
+			if rbErr := os.Rename(backupPath, finalDest); rbErr != nil {
+				return errors.Join(err, fmt.Errorf("rollback %s (backup preserved at %s): %w", name, backupPath, rbErr))
+			}
 		}
 		return err
 	}
 	if err := recordRapidOCRManifestEntryLocked(destDir, name, sha256Hex); err != nil {
-		_ = os.Remove(finalDest)
+		rmErr := os.Remove(finalDest)
 		if backupPath != "" {
-			_ = os.Rename(backupPath, finalDest)
+			if rbErr := os.Rename(backupPath, finalDest); rbErr != nil {
+				return errors.Join(err, rmErr, fmt.Errorf("rollback %s (backup preserved at %s): %w", name, backupPath, rbErr))
+			}
+		}
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(err, rmErr)
 		}
 		return err
 	}
@@ -352,19 +359,34 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(backupDir)
+	preserveBackup := false
+	defer func() {
+		if !preserveBackup {
+			_ = os.RemoveAll(backupDir)
+		}
+	}()
 
 	var (
 		installed []string
 		backedUp  []string
 	)
-	rollback := func() {
+	rollback := func(primaryErr error) error {
+		var rbErrs []error
 		for _, name := range installed {
-			_ = os.Remove(filepath.Join(ocrDir, name))
+			if rmErr := os.Remove(filepath.Join(ocrDir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("remove staged %s: %w", name, rmErr))
+			}
 		}
 		for _, name := range backedUp {
-			_ = os.Rename(filepath.Join(backupDir, name), filepath.Join(ocrDir, name))
+			if mvErr := os.Rename(filepath.Join(backupDir, name), filepath.Join(ocrDir, name)); mvErr != nil {
+				preserveBackup = true
+				rbErrs = append(rbErrs, fmt.Errorf("restore %s (backup preserved at %s): %w", name, backupDir, mvErr))
+			}
 		}
+		if len(rbErrs) > 0 {
+			return errors.Join(append([]error{primaryErr}, rbErrs...)...)
+		}
+		return primaryErr
 	}
 	backupIfExists := func(name string) error {
 		dst := filepath.Join(ocrDir, name)
@@ -383,12 +405,10 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	for _, e := range entries {
 		name := e.Name()
 		if err := backupIfExists(name); err != nil {
-			rollback()
-			return "", err
+			return "", rollback(err)
 		}
 		if err := os.Rename(filepath.Join(stageDir, name), filepath.Join(ocrDir, name)); err != nil {
-			rollback()
-			return "", err
+			return "", rollback(err)
 		}
 		installed = append(installed, name)
 	}
@@ -398,14 +418,12 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	for name := range allowedFiles {
 		if _, kept := extractedHashes[name]; !kept {
 			if err := backupIfExists(name); err != nil {
-				rollback()
-				return "", err
+				return "", rollback(err)
 			}
 		}
 	}
 	if err := writeRapidOCRManifest(ocrDir, extractedHashes); err != nil {
-		rollback()
-		return "", err
+		return "", rollback(err)
 	}
 	return ocrDir, nil
 }

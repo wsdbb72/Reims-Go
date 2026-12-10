@@ -103,4 +103,27 @@ FOO = "bar"
 			t.Fatalf("ReadConfiguredEnv = (%q, %v), want bar", env, ok)
 		}
 	})
+
+	t.Run("case_insensitive_network_fields_and_conflict_rejection", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := "[Network]\nEnabled = true\nMAC = \"52:54:00:aa:bb:11\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "vm.toml"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if enabled, ok := ReadVMNetworkEnabled(dir); !ok || !enabled {
+			t.Fatalf("case-insensitive ReadVMNetworkEnabled = (%v, %v), want (true, true)", enabled, ok)
+		}
+		if mac, err := ReadVMNetworkMAC(dir); err != nil || mac != "52:54:00:aa:bb:11" {
+			t.Fatalf("case-insensitive ReadVMNetworkMAC = (%q, %v)", mac, err)
+		}
+
+		// Conflicting case variants must fail deterministically instead of picking randomly.
+		conflict := "[network]\nenabled = true\nEnabled = false\n"
+		if err := os.WriteFile(filepath.Join(dir, "vm.toml"), []byte(conflict), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := ReadVMNetworkEnabled(dir); ok {
+			t.Fatal("expected conflicting case variants for enabled to return ok=false")
+		}
+	})
 }

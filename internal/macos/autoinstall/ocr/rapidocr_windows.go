@@ -106,7 +106,11 @@ type RapidOCREngine struct {
 // NewRapidOCREngine initializes RapidOcrOnnx.dll and PP-OCRv4 mobile models
 // from <dataDir>/ocr/.
 func NewRapidOCREngine(dataDir string) (*RapidOCREngine, error) {
-	paths, err := ResolveRapidOCRPaths(dataDir)
+	ocrDir := filepath.Join(strings.TrimSpace(dataDir), "ocr")
+	unlockDir := lockRapidOCRDir(ocrDir)
+	defer unlockDir()
+
+	paths, err := resolveRapidOCRPathsLocked(dataDir)
 	if err != nil {
 		return nil, err
 	}
@@ -402,6 +406,16 @@ type RapidOCRPaths struct {
 
 // ResolveRapidOCRPaths locates the installed RapidOCR ONNX DLL and PP-OCRv4 models.
 func ResolveRapidOCRPaths(dataDir string) (RapidOCRPaths, error) {
+	trimmed := strings.TrimSpace(dataDir)
+	if trimmed == "" {
+		return RapidOCRPaths{}, errors.New("missing RapidOCR data directory")
+	}
+	unlockDir := lockRapidOCRDir(filepath.Join(trimmed, "ocr"))
+	defer unlockDir()
+	return resolveRapidOCRPathsLocked(trimmed)
+}
+
+func resolveRapidOCRPathsLocked(dataDir string) (RapidOCRPaths, error) {
 	trimmed := strings.TrimSpace(dataDir)
 	if trimmed == "" {
 		return RapidOCRPaths{}, errors.New("missing RapidOCR data directory")

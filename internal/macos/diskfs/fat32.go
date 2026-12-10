@@ -152,8 +152,11 @@ func (f *FAT32) WriteFAT(c uint32, val uint32) error {
 }
 
 // ClusterChain follows the FAT32 cluster chain starting at first, rejecting
-// out-of-range clusters and cycles, and capping length by maxBytes.
+// invalid/out-of-range clusters and cycles, and capping length by maxBytes.
 func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
+	if !f.validCluster(first) {
+		return nil, fmt.Errorf("FAT32 start cluster %d out of range [2..%d]", first, f.MaxCluster)
+	}
 	if maxBytes == 0 {
 		maxBytes = MaxDefaultReadBytes
 	}
@@ -161,7 +164,10 @@ func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 	seen := make(map[uint32]bool)
 	c := first
 	maxClusters := int(maxBytes/f.ClusterSize) + 2
-	for c >= 2 && c < FATEOC && len(chain) < maxClusters {
+	for len(chain) < maxClusters {
+		if c >= FATEOC {
+			return chain, nil
+		}
 		if !f.validCluster(c) {
 			return nil, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
 		}

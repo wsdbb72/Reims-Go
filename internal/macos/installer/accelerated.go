@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -353,7 +354,7 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 	}
 	// Partition 2 (index 1) is the FAT32 Recovery partition.
 	part := parts[1]
-	partOff, _, err := part.ByteRange()
+	partOff, partSize, err := part.ByteRange()
 	if err != nil {
 		return nil, false
 	}
@@ -410,8 +411,16 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 		return nil, false
 	}
 
+	dmgRelOff := fs.ClusterOffset(dmgEnt.FirstCluster)
+	dmgSize := uint64(dmgEnt.Size)
+	if dmgRelOff > partSize || dmgSize > partSize-dmgRelOff {
+		return nil, false
+	}
+	if partOff > math.MaxInt64 || dmgRelOff > uint64(math.MaxInt64)-partOff {
+		return nil, false
+	}
 	info := &recoveryPartitionInfo{
-		dmgOffset:  int64(partOff + fs.ClusterOffset(dmgEnt.FirstCluster)),
+		dmgOffset:  int64(partOff + dmgRelOff),
 		dmgSize:    int64(dmgEnt.Size),
 		contiguous: fs.IsContiguous(dmgEnt.FirstCluster, int64(dmgEnt.Size)),
 		chunklist:  chuBytes,

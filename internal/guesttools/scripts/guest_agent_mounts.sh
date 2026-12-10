@@ -441,4 +441,3 @@ report_status() {
         reported_drop_mount_denied="$drop_mount_denied"
     fi
 }
-

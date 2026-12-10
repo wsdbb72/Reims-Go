@@ -87,4 +87,16 @@ func TestGPTAndFAT32RoundTrip(t *testing.T) {
 	if err != nil || string(data) != "world" {
 		t.Fatalf("ReadChain = (%q, %v), want %q", string(data), err, "world")
 	}
+
+	// ClusterChain must reject invalid starting clusters and corrupt next-cluster entries.
+	for _, badStart := range []uint32{0, 1, fs.MaxCluster + 1, 0x0ffffff8} {
+		if _, err := fs.ClusterChain(badStart, 4); err == nil {
+			t.Fatalf("ClusterChain(%#x) unexpectedly succeeded", badStart)
+		}
+	}
+	// Point cluster 3 to bad cluster 1 (not EOC, out of range) and verify error.
+	binary.LittleEndian.PutUint32(disk[fatOff+3*4:], 1)
+	if _, err := fs.ClusterChain(3, 4); err == nil {
+		t.Fatal("ClusterChain should fail when FAT entry points to invalid cluster 1")
+	}
 }

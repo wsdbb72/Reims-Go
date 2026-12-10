@@ -115,4 +115,3 @@ hash_png_file() {
 hash_files_file() {
     { printf 'files:'; cat "$1"; } | shasum -a 256 2>/dev/null | awk '{print $1}'
 }
-

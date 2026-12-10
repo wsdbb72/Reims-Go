@@ -197,7 +197,6 @@ func extractAppUpdateZip(zipPath, dir string) (string, string, error) {
 		return "", "", errors.New("update archive does not contain a Windows executable")
 	}
 	destPath := filepath.Join(dir, baseName)
-	_ = os.Remove(destPath)
 	if err := os.Rename(staged, destPath); err != nil {
 		return "", "", fmt.Errorf("publish extracted update %s: %w", baseName, err)
 	}

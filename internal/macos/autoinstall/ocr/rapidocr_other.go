@@ -29,6 +29,8 @@ func IsRapidOCRInstalled(dataDir string) bool {
 		return false
 	}
 	dir := filepath.Join(strings.TrimSpace(dataDir), "ocr")
+	unlockDir := lockRapidOCRDir(dir)
+	defer unlockDir()
 	reqNames := []string{"RapidOcrOnnx.dll", "ch_PP-OCRv4_det_infer.onnx", "ch_PP-OCRv4_rec_infer.onnx", "ppocr_keys_v1.txt"}
 	optNames := []string{"ch_ppocr_mobile_v2.0_cls_infer.onnx"}
 	for _, f := range reqNames {

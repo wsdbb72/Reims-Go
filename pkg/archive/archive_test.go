@@ -85,10 +85,21 @@ func TestExtractZipTraversalSymlinkAndReservedNamesRejected(t *testing.T) {
 		body []byte
 		mode os.FileMode
 	}{
-		{name: "sub/CON.txt", body: []byte("device")},
+		{name: "sub/CON .txt", body: []byte("device")},
 	})
 	if err := ExtractZip(devZip, t.TempDir(), Options{}); err == nil {
 		t.Fatal("expected Windows reserved device name zip to fail")
+	}
+
+	superZip := buildTestZip(t, []struct {
+		name string
+		body []byte
+		mode os.FileMode
+	}{
+		{name: "COM¹.txt", body: []byte("device")},
+	})
+	if err := ExtractZip(superZip, t.TempDir(), Options{}); err == nil {
+		t.Fatal("expected Windows superscript device name zip to fail")
 	}
 }
 
@@ -213,5 +224,64 @@ func TestExtractTarSafetyBudgetsAndDecodedLimit(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dst, "bin", "app-link"))
 	if err != nil || string(got) != "runtime-bin" {
 		t.Fatalf("symlink/copy fallback content = %q, err = %v", string(got), err)
+	}
+
+	// Hardlink to a pre-existing file (not extracted by this archive) must be rejected.
+	preDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(preDir, "preexisting.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	preLinkTar := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "stolen.txt", Typeflag: tar.TypeLink, Linkname: "preexisting.txt"})
+	})
+	if err := ExtractTar(bytes.NewReader(preLinkTar), preDir, Options{AllowHardlinks: true}); err == nil {
+		t.Fatal("expected hardlink to pre-existing file to fail")
+	}
+
+	// Trailing data past tar EOF must count against MaxDecodedBytes.
+	smallTar := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("x"))
+	})
+	withTrailing := append(append([]byte(nil), smallTar...), bytes.Repeat([]byte{0}, 8192)...)
+	if err := ExtractTar(bytes.NewReader(withTrailing), t.TempDir(), Options{MaxDecodedBytes: 4096}); err == nil {
+		t.Fatal("expected trailing data past tar EOF to exceed MaxDecodedBytes")
+	}
+}
+
+func TestExtractTarChainedAndForwardSymlinkEscapeRejected(t *testing.T) {
+	// Symlink chain where non-cleanable `..` traverses a preceding symlink to escape root:
+	// a/b/link -> .. (resolves to a), then a/b/escape -> link/../../etc/passwd.
+	chainedEscape := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/link", Typeflag: tar.TypeSymlink, Linkname: ".."})
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "link/../../etc/passwd"})
+	})
+	if err := ExtractTar(bytes.NewReader(chainedEscape), t.TempDir(), Options{AllowSymlinks: true}); err == nil {
+		t.Fatal("expected chained symlink escape to fail")
+	}
+
+	// Same escape in reverse (forward-referencing) order: escape is created before link.
+	forwardEscape := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "link/../../etc/passwd"})
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/link", Typeflag: tar.TypeSymlink, Linkname: ".."})
+	})
+	if err := ExtractTar(bytes.NewReader(forwardEscape), t.TempDir(), Options{AllowSymlinks: true}); err == nil {
+		t.Fatal("expected forward-referencing symlink escape to fail")
+	}
+
+	// Direct validator check independent of OS symlink creation privileges:
+	// verify a/b/link -> .. followed by link/../../etc/passwd escapes root even
+	// if Windows lacks SeCreateSymbolicLinkPrivilege in ExtractTar.
+	rootDir := t.TempDir()
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, _, err := validateRelativeSymlink(root, "sub/link", "../../escape"); err == nil {
+		t.Fatal("expected validateRelativeSymlink to reject root escape")
+	}
+	if _, _, err := validateRelativeSymlink(root, "sub/link", "CON .txt"); err == nil {
+		t.Fatal("expected validateRelativeSymlink to reject Windows reserved device name")
 	}
 }

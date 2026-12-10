@@ -421,4 +421,3 @@ defer_file_delivery() {
     file_retry_polls=3
     last_server_seq="$new_seq"
 }
-
