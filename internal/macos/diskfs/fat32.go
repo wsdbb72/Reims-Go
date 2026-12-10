@@ -19,15 +19,16 @@ const (
 // FAT32 provides read (and when backed by a BlockDevice, write) access to a
 // FAT32 partition starting at a known byte offset.
 type FAT32 struct {
-	reader      BlockReader
-	writer      BlockDevice
-	FatOffset   uint64
-	NumFATs     uint64
-	FatBytes    uint64
-	DataOffset  uint64
-	ClusterSize uint64
-	RootCluster uint32
-	MaxCluster  uint32
+	reader         BlockReader
+	writer         BlockDevice
+	BytesPerSector uint64
+	FatOffset      uint64
+	NumFATs        uint64
+	FatBytes       uint64
+	DataOffset     uint64
+	ClusterSize    uint64
+	RootCluster    uint32
+	MaxCluster     uint32
 }
 
 // DirEntry represents one decoded FAT32 directory entry.
@@ -59,43 +60,66 @@ func OpenFAT32(d BlockReader, partOffset uint64) (*FAT32, error) {
 	if bpb[510] != 0x55 || bpb[511] != 0xaa || fat16Sectors != 0 || fat32Sectors == 0 {
 		return nil, fmt.Errorf("partition is not FAT32")
 	}
-	if bps < 512 || spc == 0 || numFATs == 0 {
+	if bps < 512 || (bps&(bps-1)) != 0 || bps > 4096 || spc == 0 || numFATs == 0 {
 		return nil, fmt.Errorf("invalid FAT32 geometry")
 	}
 	rootClus := binary.LittleEndian.Uint32(bpb[44:48])
 	if rootClus < 2 {
 		return nil, fmt.Errorf("invalid FAT32 root cluster %d", rootClus)
 	}
-	dataSectors := uint64(0)
 	metaSectors := reserved + numFATs*fat32Sectors
-	if totalSectors > metaSectors {
-		dataSectors = totalSectors - metaSectors
+	if totalSectors <= metaSectors {
+		return nil, fmt.Errorf("invalid FAT32 sector layout")
 	}
-	maxCluster := uint32(2 + dataSectors/spc - 1)
+	dataSectors := totalSectors - metaSectors
+	clusterCount := dataSectors / spc
+	if clusterCount == 0 {
+		return nil, fmt.Errorf("FAT32 partition has no data clusters")
+	}
+	maxCluster := uint32(2 + clusterCount - 1)
 	if fatEntries := uint32((fat32Sectors * bps) / 4); fatEntries > 2 && maxCluster >= fatEntries {
 		maxCluster = fatEntries - 1
 	}
+	if rootClus > maxCluster {
+		return nil, fmt.Errorf("FAT32 root cluster %d exceeds max cluster %d", rootClus, maxCluster)
+	}
 	w, _ := d.(BlockDevice)
 	return &FAT32{
-		reader:      d,
-		writer:      w,
-		FatOffset:   partOffset + reserved*bps,
-		NumFATs:     numFATs,
-		FatBytes:    fat32Sectors * bps,
-		DataOffset:  partOffset + metaSectors*bps,
-		ClusterSize: spc * bps,
-		RootCluster: rootClus,
-		MaxCluster:  maxCluster,
+		reader:         d,
+		writer:         w,
+		BytesPerSector: bps,
+		FatOffset:      partOffset + reserved*bps,
+		NumFATs:        numFATs,
+		FatBytes:       fat32Sectors * bps,
+		DataOffset:     partOffset + metaSectors*bps,
+		ClusterSize:    spc * bps,
+		RootCluster:    rootClus,
+		MaxCluster:     maxCluster,
 	}, nil
 }
 
-// ClusterOffset returns the disk byte offset of cluster c (c >= 2).
+func (f *FAT32) validCluster(c uint32) bool {
+	return c >= 2 && c <= f.MaxCluster
+}
+
+// ClusterOffset returns the byte offset of cluster c relative to the reader.
 func (f *FAT32) ClusterOffset(c uint32) uint64 {
 	return f.DataOffset + uint64(c-2)*f.ClusterSize
 }
 
-// ReadFAT returns the next-cluster entry for cluster c.
+// ReadCluster reads a single validated cluster c into buf (len(buf) == ClusterSize).
+func (f *FAT32) ReadCluster(c uint32, buf []byte) error {
+	if !f.validCluster(c) {
+		return fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
+	}
+	return f.reader.ReadAt(f.ClusterOffset(c), buf)
+}
+
+// ReadFAT returns the next-cluster entry for validated cluster c.
 func (f *FAT32) ReadFAT(c uint32) (uint32, error) {
+	if !f.validCluster(c) {
+		return 0, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
+	}
 	var b [4]byte
 	if err := f.reader.ReadAt(f.FatOffset+uint64(c)*4, b[:]); err != nil {
 		return 0, err
@@ -103,11 +127,14 @@ func (f *FAT32) ReadFAT(c uint32) (uint32, error) {
 	return binary.LittleEndian.Uint32(b[:]) & 0x0fffffff, nil
 }
 
-// WriteFAT updates cluster c across all FAT copies while preserving the top 4
-// reserved bits of the FAT32 entry.
+// WriteFAT updates validated cluster c across all FAT copies while preserving
+// the top 4 reserved bits of the FAT32 entry.
 func (f *FAT32) WriteFAT(c uint32, val uint32) error {
 	if f.writer == nil {
 		return errors.New("FAT32 image is read-only")
+	}
+	if !f.validCluster(c) {
+		return fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
 	}
 	var cur [4]byte
 	if err := f.reader.ReadAt(f.FatOffset+uint64(c)*4, cur[:]); err != nil {
@@ -125,7 +152,7 @@ func (f *FAT32) WriteFAT(c uint32, val uint32) error {
 }
 
 // ClusterChain follows the FAT32 cluster chain starting at first, rejecting
-// cycles and capping length by maxBytes (defaulting to MaxDefaultReadBytes).
+// out-of-range clusters and cycles, and capping length by maxBytes.
 func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 	if maxBytes == 0 {
 		maxBytes = MaxDefaultReadBytes
@@ -135,6 +162,9 @@ func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 	c := first
 	maxClusters := int(maxBytes/f.ClusterSize) + 2
 	for c >= 2 && c < FATEOC && len(chain) < maxClusters {
+		if !f.validCluster(c) {
+			return nil, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
+		}
 		if seen[c] {
 			return nil, fmt.Errorf("FAT32 cluster loop at %d", c)
 		}
@@ -163,7 +193,7 @@ func (f *FAT32) ReadChain(start uint32, exactBytes int64) ([]byte, error) {
 	var out bytes.Buffer
 	buf := make([]byte, f.ClusterSize)
 	for _, c := range chain {
-		if err := f.reader.ReadAt(f.ClusterOffset(c), buf); err != nil {
+		if err := f.ReadCluster(c, buf); err != nil {
 			return nil, err
 		}
 		out.Write(buf)
@@ -178,15 +208,18 @@ func (f *FAT32) ReadChain(start uint32, exactBytes int64) ([]byte, error) {
 }
 
 // IsContiguous reports whether a file of byteSize starting at first occupies
-// consecutive clusters with no fragmentation.
+// consecutive valid clusters with no fragmentation.
 func (f *FAT32) IsContiguous(first uint32, byteSize int64) bool {
-	if first < 2 || byteSize <= 0 {
+	if !f.validCluster(first) || byteSize <= 0 {
 		return false
 	}
 	needClusters := (byteSize + int64(f.ClusterSize) - 1) / int64(f.ClusterSize)
+	if uint64(first)+uint64(needClusters)-1 > uint64(f.MaxCluster) {
+		return false
+	}
 	cur := first
 	for i := int64(0); i < needClusters; i++ {
-		if cur != first+uint32(i) {
+		if cur != first+uint32(i) || !f.validCluster(cur) {
 			return false
 		}
 		next, err := f.ReadFAT(cur)
@@ -236,7 +269,7 @@ func (f *FAT32) ReadDir(dirCluster uint32) ([]DirEntry, error) {
 	)
 	for _, c := range chain {
 		cOff := f.ClusterOffset(c)
-		if err := f.reader.ReadAt(cOff, buf); err != nil {
+		if err := f.ReadCluster(c, buf); err != nil {
 			return nil, err
 		}
 		for pos := 0; pos+32 <= len(buf); pos += 32 {

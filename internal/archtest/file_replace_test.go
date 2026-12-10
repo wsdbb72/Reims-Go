@@ -9,6 +9,7 @@ import (
 // download too large for memory, a rotated log, the running executable, or
 // several files that must change together.
 var renameOwners = map[string]bool{
+	"internal/app/appupdate_flow.go":                  true, // extracted update executable moved from staging dir
 	"internal/app/guesttools_flow.go":                 true, // file copied into the shared folder
 	"internal/app/ui_health.go":                       true, // log rotation
 	"internal/fetch/fetch.go":                         true, // download

@@ -3,14 +3,13 @@ package archive
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 func buildTestZip(t *testing.T, entries []struct {
@@ -47,32 +46,18 @@ func buildTestZip(t *testing.T, entries []struct {
 	return p
 }
 
-func buildTestTarZst(t *testing.T, fn func(*tar.Writer)) string {
+func buildTestTarBytes(t *testing.T, fn func(*tar.Writer)) []byte {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "test.tar.zst")
-	f, err := os.Create(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zw, err := zstd.NewWriter(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tw := tar.NewWriter(zw)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
 	fn(tw)
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return buf.Bytes()
 }
 
-func TestExtractZipTraversalAndSymlinkRejected(t *testing.T) {
+func TestExtractZipTraversalSymlinkAndReservedNamesRejected(t *testing.T) {
 	badZip := buildTestZip(t, []struct {
 		name string
 		body []byte
@@ -94,6 +79,17 @@ func TestExtractZipTraversalAndSymlinkRejected(t *testing.T) {
 	if err := ExtractZip(symZip, t.TempDir(), Options{}); err == nil {
 		t.Fatal("expected symlink zip to fail")
 	}
+
+	devZip := buildTestZip(t, []struct {
+		name string
+		body []byte
+		mode os.FileMode
+	}{
+		{name: "sub/CON.txt", body: []byte("device")},
+	})
+	if err := ExtractZip(devZip, t.TempDir(), Options{}); err == nil {
+		t.Fatal("expected Windows reserved device name zip to fail")
+	}
 }
 
 func TestExtractZipBudgetsAndFilterAndHash(t *testing.T) {
@@ -110,6 +106,16 @@ func TestExtractZipBudgetsAndFilterAndHash(t *testing.T) {
 		{name: "ignored.txt", body: []byte("skip me")},
 	})
 
+	// Exceeding MaxEntries fails even when Filter is set.
+	if err := ExtractZip(z, t.TempDir(), Options{
+		MaxEntries: 1,
+		Filter: func(string, os.FileInfo) (string, bool, error) {
+			return "", false, nil
+		},
+	}); err == nil {
+		t.Fatal("expected MaxEntries limit to fail even with Filter")
+	}
+
 	// Exceeding MaxFileBytes fails.
 	if err := ExtractZip(z, t.TempDir(), Options{MaxFileBytes: 4}); err == nil {
 		t.Fatal("expected MaxFileBytes limit to fail")
@@ -124,6 +130,7 @@ func TestExtractZipBudgetsAndFilterAndHash(t *testing.T) {
 	dst := t.TempDir()
 	gotHashes := map[string]string{}
 	err := ExtractZip(z, dst, Options{
+		MaxEntries:       4,
 		MaxFiles:         1,
 		MaxFileBytes:     1024,
 		MaxTotalBytes:    1024,
@@ -150,32 +157,58 @@ func TestExtractZipBudgetsAndFilterAndHash(t *testing.T) {
 	}
 }
 
-func TestExtractTarZstSafetyAndLimits(t *testing.T) {
-	escapeTar := buildTestTarZst(t, func(tw *tar.Writer) {
+func TestExtractTarSafetyBudgetsAndDecodedLimit(t *testing.T) {
+	escapeTar := buildTestTarBytes(t, func(tw *tar.Writer) {
 		_ = tw.WriteHeader(&tar.Header{
 			Name:     "sub/link",
 			Typeflag: tar.TypeSymlink,
 			Linkname: "../../etc/passwd",
 		})
 	})
-	if err := ExtractTarZst(escapeTar, t.TempDir(), Options{AllowSymlinks: true}); err == nil {
+	if err := ExtractTar(bytes.NewReader(escapeTar), t.TempDir(), Options{AllowSymlinks: true}); err == nil {
 		t.Fatal("expected escaping symlink tar to fail")
 	}
 
-	// Symlink disabled by default.
-	safeLinkTar := buildTestTarZst(t, func(tw *tar.Writer) {
+	// Directory entries count toward MaxEntries.
+	dirTar := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a/", Mode: 0o755, Typeflag: tar.TypeDir})
+		_ = tw.WriteHeader(&tar.Header{Name: "b/", Mode: 0o755, Typeflag: tar.TypeDir})
+	})
+	if err := ExtractTar(bytes.NewReader(dirTar), t.TempDir(), Options{MaxEntries: 1}); err == nil {
+		t.Fatal("expected directory count to enforce MaxEntries")
+	}
+
+	// Skipped tar entries still count toward MaxDecodedBytes.
+	bigSkipped := buildTestTarBytes(t, func(tw *tar.Writer) {
+		body := bytes.Repeat([]byte("A"), 4096)
+		_ = tw.WriteHeader(&tar.Header{Name: "skip.bin", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(body)
+		_ = tw.WriteHeader(&tar.Header{Name: "keep.txt", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("ok"))
+	})
+	if err := ExtractTar(bytes.NewReader(bigSkipped), t.TempDir(), Options{
+		MaxDecodedBytes: 2048,
+		Filter: func(cleanName string, _ os.FileInfo) (string, bool, error) {
+			return "", cleanName == "keep.txt", nil
+		},
+	}); err == nil {
+		t.Fatal("expected skipped tar entry to hit MaxDecodedBytes")
+	}
+
+	// Symlink disabled by default; enabled works with copy fallback on Windows.
+	safeLinkTar := buildTestTarBytes(t, func(tw *tar.Writer) {
 		body := []byte("runtime-bin")
 		_ = tw.WriteHeader(&tar.Header{Name: "bin/app", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg})
 		_, _ = tw.Write(body)
 		_ = tw.WriteHeader(&tar.Header{Name: "bin/app-link", Typeflag: tar.TypeSymlink, Linkname: "app"})
 	})
-	if err := ExtractTarZst(safeLinkTar, t.TempDir(), Options{}); err == nil {
+	if err := ExtractTar(bytes.NewReader(safeLinkTar), t.TempDir(), Options{}); err == nil {
 		t.Fatal("expected symlink tar to fail when AllowSymlinks=false")
 	}
 
 	dst := t.TempDir()
-	if err := ExtractTarZst(safeLinkTar, dst, Options{AllowSymlinks: true}); err != nil {
-		t.Fatalf("ExtractTarZst with AllowSymlinks=true failed: %v", err)
+	if err := ExtractTar(bytes.NewReader(safeLinkTar), dst, Options{AllowSymlinks: true}); err != nil {
+		t.Fatalf("ExtractTar with AllowSymlinks=true failed: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dst, "bin", "app-link"))
 	if err != nil || string(got) != "runtime-bin" {

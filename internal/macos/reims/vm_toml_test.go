@@ -73,4 +73,34 @@ mac = '52:54:00:12:34:56'
 			t.Fatal("expected multicast MAC to fail validation")
 		}
 	})
+
+	t.Run("unrelated_section_type_mismatch_does_not_mask_other_fields", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `
+[display]
+resolution = 12345
+
+[network]
+enabled = true
+mac = "52:54:00:11:22:33"
+
+[extra_env]
+FOO = "bar"
+`
+		if err := os.WriteFile(filepath.Join(dir, "vm.toml"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := ReadConfiguredResolution(dir); ok {
+			t.Fatal("expected non-string display.resolution to return found=false")
+		}
+		if enabled, ok := ReadVMNetworkEnabled(dir); !ok || !enabled {
+			t.Fatalf("ReadVMNetworkEnabled = (%v, %v), want (true, true)", enabled, ok)
+		}
+		if mac, err := ReadVMNetworkMAC(dir); err != nil || mac != "52:54:00:11:22:33" {
+			t.Fatalf("ReadVMNetworkMAC = (%q, %v), want 52:54:00:11:22:33", mac, err)
+		}
+		if env, ok := ReadConfiguredEnv(dir, "FOO"); !ok || env != "bar" {
+			t.Fatalf("ReadConfiguredEnv = (%q, %v), want bar", env, ok)
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 )
 
@@ -39,6 +40,9 @@ func NewFileReader(f *os.File) FileReader {
 }
 
 func (r FileReader) ReadAt(off uint64, buf []byte) error {
+	if off > math.MaxInt64 {
+		return fmt.Errorf("read offset overflow: %d", off)
+	}
 	_, err := r.f.ReadAt(buf, int64(off))
 	return err
 }
@@ -50,9 +54,67 @@ type GPTPartition struct {
 	LastLBA  uint64
 }
 
-// ByteOffset returns the partition start byte offset (FirstLBA * SectorSize).
+// ByteRange returns the validated byte offset and byte length of p, guarding
+// against uint64 multiplication and range overflow.
+func (p GPTPartition) ByteRange() (offset, size uint64, err error) {
+	if p.FirstLBA == 0 || p.LastLBA < p.FirstLBA {
+		return 0, 0, fmt.Errorf("invalid GPT partition LBA range [%d..%d]", p.FirstLBA, p.LastLBA)
+	}
+	const maxLBA = math.MaxUint64/SectorSize - 1
+	if p.FirstLBA > maxLBA || p.LastLBA > maxLBA {
+		return 0, 0, fmt.Errorf("GPT partition LBA range [%d..%d] overflows byte offset", p.FirstLBA, p.LastLBA)
+	}
+	sectors := p.LastLBA - p.FirstLBA + 1
+	return p.FirstLBA * SectorSize, sectors * SectorSize, nil
+}
+
+// ByteOffset returns the partition start byte offset (FirstLBA * SectorSize),
+// or 0 if the LBA overflows. Prefer ByteRange or PartitionReader for bounds safety.
 func (p GPTPartition) ByteOffset() uint64 {
-	return p.FirstLBA * SectorSize
+	off, _, err := p.ByteRange()
+	if err != nil {
+		return 0
+	}
+	return off
+}
+
+type sectionReader struct {
+	base   BlockReader
+	offset uint64
+	size   uint64
+}
+
+func (s *sectionReader) ReadAt(off uint64, buf []byte) error {
+	if off > s.size || uint64(len(buf)) > s.size-off {
+		return fmt.Errorf("partition read past end (%d + %d > %d)", off, len(buf), s.size)
+	}
+	return s.base.ReadAt(s.offset+off, buf)
+}
+
+type sectionDevice struct {
+	sectionReader
+	writer BlockDevice
+}
+
+func (s *sectionDevice) WriteAt(off uint64, data []byte) error {
+	if off > s.size || uint64(len(data)) > s.size-off {
+		return fmt.Errorf("partition write past end (%d + %d > %d)", off, len(data), s.size)
+	}
+	return s.writer.WriteAt(s.offset+off, data)
+}
+
+// PartitionReader returns a BlockReader (and BlockDevice if d implements
+// BlockDevice) whose reads and writes are strictly confined to p's byte range.
+func PartitionReader(d BlockReader, p GPTPartition) (BlockReader, error) {
+	off, size, err := p.ByteRange()
+	if err != nil {
+		return nil, err
+	}
+	sr := sectionReader{base: d, offset: off, size: size}
+	if w, ok := d.(BlockDevice); ok {
+		return &sectionDevice{sectionReader: sr, writer: w}, nil
+	}
+	return &sr, nil
 }
 
 // ReadGPTPartitions parses the primary GPT header at LBA 1 and returns up to
@@ -70,6 +132,9 @@ func ReadGPTPartitions(d BlockReader) ([]GPTPartition, error) {
 	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
 	if entrySize < 128 || entrySize > 4096 {
 		return nil, fmt.Errorf("invalid GPT entry size %d", entrySize)
+	}
+	if partLBA > math.MaxUint64/SectorSize {
+		return nil, fmt.Errorf("invalid GPT partition table LBA %d", partLBA)
 	}
 	if partCount > 128 {
 		partCount = 128
@@ -100,6 +165,9 @@ func FindGPTPartitionByType(d BlockReader, typeGUID [16]byte) (GPTPartition, err
 	}
 	for _, p := range parts {
 		if bytes.Equal(p.TypeGUID[:], typeGUID[:]) {
+			if _, _, err := p.ByteRange(); err != nil {
+				return GPTPartition{}, err
+			}
 			return p, nil
 		}
 	}

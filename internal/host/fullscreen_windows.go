@@ -211,7 +211,11 @@ func FindProcessDisplayWindow(pids []uint32, filter DisplayWindowFilter) uintptr
 		bestArea int64
 	)
 	for _, hwnd := range matches {
-		area, ok := matchDisplayWindow(hwnd, windowPID(hwnd), filter)
+		pid := windowPID(hwnd)
+		if !targets[pid] {
+			continue
+		}
+		area, ok := matchDisplayWindow(hwnd, pid, filter)
 		if !ok {
 			continue
 		}

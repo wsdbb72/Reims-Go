@@ -19,6 +19,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/filelock"
 	"github.com/Nwflower/reims-go/internal/host"
 	"github.com/Nwflower/reims-go/pkg/archive"
+	"github.com/klauspost/compress/zstd"
 )
 
 type Manifest struct {
@@ -601,7 +602,19 @@ func fileSHA256(path string) (string, error) {
 // extractTarZst decompresses and extracts a .tar.zst runtime archive in pure Go
 // (no dependency on Windows tar.exe libzstd support or an external zstd binary).
 func extractTarZst(archivePath, destDir string) error {
-	return archive.ExtractTarZst(archivePath, destDir, archive.Options{
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return fmt.Errorf("open archive: %w", err)
+	}
+	defer f.Close()
+
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("init zstd reader: %w", err)
+	}
+	defer zr.Close()
+
+	return archive.ExtractTar(zr, destDir, archive.Options{
 		AllowSymlinks:  true,
 		AllowHardlinks: true,
 	})

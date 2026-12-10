@@ -96,11 +96,11 @@ func EffectiveNetworkMode(networkEnabled bool, extraArgs string, record NetworkR
 
 // ReadVMNetworkEnabled 只读解析 vm.toml 中 [network] 节的 enabled 字段（永不改写 vm.toml）。
 func ReadVMNetworkEnabled(vmDir string) (bool, bool) {
-	cfg, err := ReadVMToml(vmDir)
-	if err != nil || cfg.Network.Enabled == nil {
+	doc, err := ReadVMToml(vmDir)
+	if err != nil {
 		return false, false
 	}
-	return *cfg.Network.Enabled, true
+	return doc.NetworkEnabled()
 }
 
 // ReadVMNetworkMAC 只读解析 vm.toml 中 [network] 节的 mac 字段（永不改写 vm.toml）。
@@ -109,14 +109,15 @@ func ReadVMNetworkMAC(vmDir string) (string, error) {
 	if strings.TrimSpace(vmDir) == "" {
 		return "", networkError("directory_missing", nil)
 	}
-	cfg, err := ReadVMToml(vmDir)
+	doc, err := ReadVMToml(vmDir)
 	if err != nil {
 		return "", networkError("args_mac_missing", err)
 	}
-	if cfg.Network.MAC == nil {
+	rawMAC, ok := doc.NetworkMAC()
+	if !ok {
 		return "", networkError("args_mac_missing", nil)
 	}
-	val := strings.TrimSpace(*cfg.Network.MAC)
+	val := strings.TrimSpace(rawMAC)
 	if hw, err := net.ParseMAC(val); err == nil && len(hw) == 6 && hw[0]&1 == 0 {
 		return strings.ToLower(hw.String()), nil
 	}

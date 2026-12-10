@@ -150,15 +150,24 @@ func downloadAppUpdate(ctx context.Context, info version.UpdateInfo, dir string,
 }
 
 // extractAppUpdateZip extracts the single Windows executable from a verified
-// release .zip into dir and returns its path and SHA-256 digest.
+// release .zip into an exclusive staging directory and moves it into dir only
+// after extraction succeeds, returning its path and SHA-256 digest.
 func extractAppUpdateZip(zipPath, dir string) (string, string, error) {
 	const maxUpdateExeBytes = 256 << 20 // 256 MiB safety cap against zip bombs
+	stageDir, err := os.MkdirTemp(dir, ".update-extract-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create update staging dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
 	var (
 		picked   bool
-		destPath string
+		staged   string
+		baseName string
 		destHash string
 	)
-	err := archive.ExtractZip(zipPath, dir, archive.Options{
+	err = archive.ExtractZip(zipPath, stageDir, archive.Options{
+		MaxEntries:    256,
 		MaxFiles:      1,
 		MaxFileBytes:  maxUpdateExeBytes,
 		MaxTotalBytes: maxUpdateExeBytes,
@@ -174,8 +183,9 @@ func extractAppUpdateZip(zipPath, dir string) (string, string, error) {
 			picked = true
 			return cleanName, true, nil
 		},
-		OnFile: func(_ string, absPath string, _ int64, sha256Hex string) error {
-			destPath = absPath
+		OnFile: func(relPath string, absPath string, _ int64, sha256Hex string) error {
+			baseName = relPath
+			staged = absPath
 			destHash = sha256Hex
 			return nil
 		},
@@ -183,8 +193,13 @@ func extractAppUpdateZip(zipPath, dir string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("extract update archive: %w", err)
 	}
-	if destPath == "" {
+	if staged == "" {
 		return "", "", errors.New("update archive does not contain a Windows executable")
+	}
+	destPath := filepath.Join(dir, baseName)
+	_ = os.Remove(destPath)
+	if err := os.Rename(staged, destPath); err != nil {
+		return "", "", fmt.Errorf("publish extracted update %s: %w", baseName, err)
 	}
 	return destPath, destHash, nil
 }

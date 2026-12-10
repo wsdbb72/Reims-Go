@@ -60,6 +60,11 @@ func (s *DIBSurface) Ensure(screenDC uintptr, w, h int32) bool {
 		return false
 	}
 	old, _, _ := procSelectObject.Call(memDC, hbmp)
+	if old == 0 || old == ^uintptr(0) {
+		_, _, _ = procDeleteObject.Call(hbmp)
+		_, _, _ = procDeleteDC.Call(memDC)
+		return false
+	}
 	s.hdc = memDC
 	s.hbmp = hbmp
 	s.old = old

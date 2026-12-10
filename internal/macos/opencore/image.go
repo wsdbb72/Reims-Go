@@ -240,28 +240,32 @@ func openDisk(path string, rw bool) (diskIO, bool, error) {
 	return &rawDisk{f: f, size: uint64(info.Size())}, false, nil
 }
 
-func findESPStart(d diskIO) (uint64, error) {
+func openESPFS(d diskIO) (*fat32FS, error) {
 	esp, err := diskfs.FindGPTPartitionByType(d, diskfs.ESPTypeGUID)
 	if err != nil {
-		return 0, fmt.Errorf("GPT has no EFI System Partition: %w", err)
+		return nil, fmt.Errorf("GPT has no EFI System Partition: %w", err)
 	}
-	return esp.ByteOffset(), nil
+	partReader, err := diskfs.PartitionReader(d, esp)
+	if err != nil {
+		return nil, err
+	}
+	partDev, ok := partReader.(diskfs.BlockDevice)
+	if !ok {
+		return nil, fmt.Errorf("ESP partition reader is not writable")
+	}
+	fs, err := diskfs.OpenFAT32(partDev, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &fat32FS{FAT32: fs, disk: partDev}, nil
 }
 
 type fat32FS struct {
 	*diskfs.FAT32
-	disk diskIO
+	disk diskfs.BlockDevice
 }
 
 type fatEntry = diskfs.DirEntry
-
-func openFAT32(d diskIO, espStart uint64) (*fat32FS, error) {
-	fs, err := diskfs.OpenFAT32(d, espStart)
-	if err != nil {
-		return nil, err
-	}
-	return &fat32FS{FAT32: fs, disk: d}, nil
-}
 
 func (f *fat32FS) findPath(path string) (*fatEntry, error) {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -416,11 +420,7 @@ func ReadConfigPlist(imagePath string) ([]byte, error) {
 		return nil, err
 	}
 	defer d.Close()
-	esp, err := findESPStart(d)
-	if err != nil {
-		return nil, err
-	}
-	fs, err := openFAT32(d, esp)
+	fs, err := openESPFS(d)
 	if err != nil {
 		return nil, err
 	}
@@ -450,11 +450,7 @@ func patchImageDirectWith(imagePath string, fn plistPatcher) (changed bool, err 
 	}
 	defer d.Close()
 
-	esp, err := findESPStart(d)
-	if err != nil {
-		return false, err
-	}
-	fs, err := openFAT32(d, esp)
+	fs, err := openESPFS(d)
 	if err != nil {
 		return false, err
 	}

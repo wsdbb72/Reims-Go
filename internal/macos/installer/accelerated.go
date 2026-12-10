@@ -353,11 +353,16 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 	}
 	// Partition 2 (index 1) is the FAT32 Recovery partition.
 	part := parts[1]
-	if part.FirstLBA == 0 || part.LastLBA <= part.FirstLBA {
+	partOff, _, err := part.ByteRange()
+	if err != nil {
 		return nil, false
 	}
-	fs, err := diskfs.OpenFAT32(reader, part.ByteOffset())
+	partReader, err := diskfs.PartitionReader(reader, part)
 	if err != nil {
+		return nil, false
+	}
+	fs, err := diskfs.OpenFAT32(partReader, 0)
+	if err != nil || fs.BytesPerSector != 512 {
 		return nil, false
 	}
 
@@ -406,7 +411,7 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 	}
 
 	info := &recoveryPartitionInfo{
-		dmgOffset:  int64(fs.ClusterOffset(dmgEnt.FirstCluster)),
+		dmgOffset:  int64(partOff + fs.ClusterOffset(dmgEnt.FirstCluster)),
 		dmgSize:    int64(dmgEnt.Size),
 		contiguous: fs.IsContiguous(dmgEnt.FirstCluster, int64(dmgEnt.Size)),
 		chunklist:  chuBytes,
@@ -428,7 +433,7 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 				if c < 2 || c >= diskfs.FATEOC {
 					return io.ErrUnexpectedEOF
 				}
-				if err := reader.ReadAt(fs.ClusterOffset(c), clusBuf); err != nil {
+				if err := fs.ReadCluster(c, clusBuf); err != nil {
 					return err
 				}
 				next, err := fs.ReadFAT(c)

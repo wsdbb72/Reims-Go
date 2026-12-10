@@ -834,21 +834,20 @@ func applyBorderlessResolutionFallback(d *VMDetail) {
 
 // ReadConfiguredResolution reads the full display resolution, including per-display values.
 func ReadConfiguredResolution(vmDir string) (raw string, found bool) {
-	cfg, err := ReadVMToml(vmDir)
-	if err != nil || cfg.Display.Resolution == nil {
+	doc, err := ReadVMToml(vmDir)
+	if err != nil {
 		return "", false
 	}
-	return *cfg.Display.Resolution, true
+	return doc.DisplayResolution()
 }
 
 // ReadConfiguredEnv reads a per-VM environment override from reims-ctl's extra_env table.
 func ReadConfiguredEnv(vmDir, key string) (string, bool) {
-	cfg, err := ReadVMToml(vmDir)
+	doc, err := ReadVMToml(vmDir)
 	if err != nil {
 		return "", false
 	}
-	value, ok := cfg.ExtraEnv[key]
-	return value, ok
+	return doc.ExtraEnv(key)
 }
 
 func (c *Client) ReadLogs(ctx context.Context, name string, serial bool) (string, error) {

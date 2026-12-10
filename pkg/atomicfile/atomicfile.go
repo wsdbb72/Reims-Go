@@ -7,7 +7,8 @@
 //   - On Windows, transient sharing/access/lock violations during replacement
 //     are retried with bounded exponential backoff; persistent errors surface.
 //   - On any failure, the previous target file remains untouched and the
-//     temporary file is removed before returning the error.
+//     temporary file is removed on a best-effort basis (any cleanup error
+//     other than os.ErrNotExist is joined onto the returned error).
 package atomicfile
 
 import (
@@ -18,8 +19,8 @@ import (
 )
 
 // Write atomically replaces path with data. The parent directory must already
-// exist. On failure, any existing target file stays intact and no temporary
-// file is left behind.
+// exist. On failure, any existing target file stays intact and Write attempts
+// to remove the temporary file before returning the error.
 func Write(path string, data []byte, perm os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -38,7 +39,10 @@ func Write(path string, data []byte, perm os.FileMode) error {
 		err = replaceFile(tmp, path)
 	}
 	if err != nil {
-		return errors.Join(err, os.Remove(tmp))
+		if rmErr := os.Remove(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return errors.Join(err, rmErr)
+		}
+		return err
 	}
 	return nil
 }

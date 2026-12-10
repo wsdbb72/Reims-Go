@@ -187,6 +187,10 @@ type dibSurface struct {
 
 func (s *dibSurface) ensure(screenDC uintptr, w, h int32) bool {
 	if !s.surf.Ensure(screenDC, w, h) {
+		s.hdc = 0
+		s.bits = nil
+		s.w = 0
+		s.h = 0
 		return false
 	}
 	s.hdc = s.surf.HDC()

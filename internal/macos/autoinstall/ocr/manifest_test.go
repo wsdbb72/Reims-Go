@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestRecordRapidOCRManifestEntrySerializesConcurrentWrites(t *testing.T) {
+func TestPublishRapidOCRAssetSerializesConcurrentWrites(t *testing.T) {
 	dir := t.TempDir()
 	const workers = 12
 	var wg sync.WaitGroup
@@ -20,7 +20,14 @@ func TestRecordRapidOCRManifestEntrySerializesConcurrentWrites(t *testing.T) {
 			defer wg.Done()
 			name := fmt.Sprintf("model-%02d.onnx", i)
 			hash := fmt.Sprintf("%064x", i+1)
-			if err := recordRapidOCRManifestEntry(dir, name, hash); err != nil {
+			tmp, err := os.CreateTemp(dir, ".stage-*")
+			if err != nil {
+				errs <- err
+				return
+			}
+			_, _ = tmp.WriteString(name)
+			_ = tmp.Close()
+			if err := publishRapidOCRAsset(dir, name, tmp.Name(), hash); err != nil {
 				errs <- err
 			}
 		}()
@@ -28,7 +35,7 @@ func TestRecordRapidOCRManifestEntrySerializesConcurrentWrites(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatalf("recordRapidOCRManifestEntry failed: %v", err)
+		t.Fatalf("publishRapidOCRAsset failed: %v", err)
 	}
 	m, err := loadRapidOCRManifest(dir)
 	if err != nil {
@@ -43,6 +50,33 @@ func TestRecordRapidOCRManifestEntrySerializesConcurrentWrites(t *testing.T) {
 		if got := m.Files[name]; got != want {
 			t.Errorf("manifest[%s] = %q, want %q", name, got, want)
 		}
+		if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != name {
+			t.Errorf("published file %s = (%q, %v)", name, string(raw), err)
+		}
+	}
+}
+
+func TestPublishRapidOCRAssetRollsBackOnManifestFailure(t *testing.T) {
+	dir := t.TempDir()
+	// Seed an existing file, then make manifest.json a non-empty directory so manifest write fails.
+	existing := filepath.Join(dir, "a.onnx")
+	if err := os.WriteFile(existing, []byte("old-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(dir, rapidOCRManifestFilename)
+	if err := os.MkdirAll(filepath.Join(manifestPath, "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(dir, ".a.onnx.dl")
+	if err := os.WriteFile(staged, []byte("new-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishRapidOCRAsset(dir, "a.onnx", staged, "0123456789abcdef"); err == nil {
+		t.Fatal("expected publishRapidOCRAsset to fail when manifest target is a directory")
+	}
+	// Previous asset file must have been restored on rollback.
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "old-bytes" {
+		t.Fatalf("existing asset after rollback = (%q, %v), want old-bytes", string(got), err)
 	}
 }
 

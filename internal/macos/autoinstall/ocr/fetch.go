@@ -165,9 +165,19 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		return "", err
 	}
 	finalDest := filepath.Join(destDir, spec.Name)
-	if ok, _ := VerifyFileSHA256(finalDest, wantHash); ok {
-		if err := recordRapidOCRManifestEntry(destDir, spec.Name, wantHash); err != nil {
-			return "", err
+	var fastHit bool
+	var fastErr error
+	func() {
+		unlockDir := lockRapidOCRDir(destDir)
+		defer unlockDir()
+		if ok, _ := VerifyFileSHA256(finalDest, wantHash); ok {
+			fastHit = true
+			fastErr = recordRapidOCRManifestEntryLocked(destDir, spec.Name, wantHash)
+		}
+	}()
+	if fastHit {
+		if fastErr != nil {
+			return "", fastErr
 		}
 		return finalDest, nil
 	}
@@ -177,8 +187,12 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		partDest := filepath.Join(destDir, spec.Name+".dl")
-		_ = os.Remove(partDest)
+		tmpF, err := os.CreateTemp(destDir, "."+spec.Name+".*.dl")
+		if err != nil {
+			return "", err
+		}
+		partDest := tmpF.Name()
+		_ = tmpF.Close()
 		gotPath, err := dl.DownloadAndWait(ctx, DownloadOptions{
 			URL:               cand.url,
 			SHA256:            wantHash,
@@ -203,16 +217,50 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s)", cand.url, actual, wantHash))
 			continue
 		}
-		if err := os.Rename(gotPath, finalDest); err != nil {
+		if err := publishRapidOCRAsset(destDir, spec.Name, gotPath, wantHash); err != nil {
 			_ = os.Remove(gotPath)
-			return "", err
-		}
-		if err := recordRapidOCRManifestEntry(destDir, spec.Name, wantHash); err != nil {
 			return "", err
 		}
 		return finalDest, nil
 	}
 	return "", fmt.Errorf("all RapidOCR mirrors failed for %s: %s", spec.Name, strings.Join(errs, "; "))
+}
+
+func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {
+	unlockDir := lockRapidOCRDir(destDir)
+	defer unlockDir()
+
+	finalDest := filepath.Join(destDir, name)
+	var backupPath string
+	if _, err := os.Stat(finalDest); err == nil {
+		bf, berr := os.CreateTemp(destDir, "."+name+".*.bak")
+		if berr != nil {
+			return berr
+		}
+		backupPath = bf.Name()
+		_ = bf.Close()
+		_ = os.Remove(backupPath)
+		if err := os.Rename(finalDest, backupPath); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(stagedPath, finalDest); err != nil {
+		if backupPath != "" {
+			_ = os.Rename(backupPath, finalDest)
+		}
+		return err
+	}
+	if err := recordRapidOCRManifestEntryLocked(destDir, name, sha256Hex); err != nil {
+		_ = os.Remove(finalDest)
+		if backupPath != "" {
+			_ = os.Rename(backupPath, finalDest)
+		}
+		return err
+	}
+	if backupPath != "" {
+		_ = os.Remove(backupPath)
+	}
+	return nil
 }
 
 // ImportOfflineBundle verifies a locally downloaded RapidOCR .zip archive against
@@ -232,10 +280,12 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 		return "", fmt.Errorf("offline bundle SHA-256 mismatch: got %s, want %s", actual, want)
 	}
 
-	ocrDir := filepath.Join(strings.TrimSpace(dataDir), "ocr")
-	stageDir := ocrDir + ".staging"
-	_ = os.RemoveAll(stageDir)
-	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+	ocrDir := filepath.Join(dataDir, "ocr")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return "", err
+	}
+	stageDir, err := os.MkdirTemp(dataDir, ".ocr-staging-*")
+	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(stageDir)
@@ -298,23 +348,63 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	if err != nil {
 		return "", err
 	}
-	for _, e := range entries {
-		src := filepath.Join(stageDir, e.Name())
-		dst := filepath.Join(ocrDir, e.Name())
-		_ = os.Remove(dst)
-		if err := os.Rename(src, dst); err != nil {
-			return "", err
+	backupDir, err := os.MkdirTemp(dataDir, ".ocr-backup-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(backupDir)
+
+	var (
+		installed []string
+		backedUp  []string
+	)
+	rollback := func() {
+		for _, name := range installed {
+			_ = os.Remove(filepath.Join(ocrDir, name))
+		}
+		for _, name := range backedUp {
+			_ = os.Rename(filepath.Join(backupDir, name), filepath.Join(ocrDir, name))
 		}
 	}
-	// Remove any stale previously imported optional files (e.g. onnxruntime.dll or
-	// cls model from an earlier bundle) not present in this replacement bundle so
-	// manifest verification stays consistent across re-imports.
+	backupIfExists := func(name string) error {
+		dst := filepath.Join(ocrDir, name)
+		if _, err := os.Stat(dst); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if err := os.Rename(dst, filepath.Join(backupDir, name)); err != nil {
+			return err
+		}
+		backedUp = append(backedUp, name)
+		return nil
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if err := backupIfExists(name); err != nil {
+			rollback()
+			return "", err
+		}
+		if err := os.Rename(filepath.Join(stageDir, name), filepath.Join(ocrDir, name)); err != nil {
+			rollback()
+			return "", err
+		}
+		installed = append(installed, name)
+	}
+	// Back up and remove any stale previously imported optional files not
+	// present in this replacement bundle so manifest verification stays
+	// consistent across re-imports and can roll back cleanly on failure.
 	for name := range allowedFiles {
 		if _, kept := extractedHashes[name]; !kept {
-			_ = os.Remove(filepath.Join(ocrDir, name))
+			if err := backupIfExists(name); err != nil {
+				rollback()
+				return "", err
+			}
 		}
 	}
 	if err := writeRapidOCRManifest(ocrDir, extractedHashes); err != nil {
+		rollback()
 		return "", err
 	}
 	return ocrDir, nil
@@ -389,12 +479,10 @@ func writeRapidOCRManifest(dir string, files map[string]string) error {
 	return atomicfile.WriteJSON(filepath.Join(dir, rapidOCRManifestFilename), rapidOCRManifest{Files: normalized}, 0o644)
 }
 
-func recordRapidOCRManifestEntry(dir, name, sha256Hex string) error {
+func recordRapidOCRManifestEntryLocked(dir, name, sha256Hex string) error {
 	if !isSafeAssetFilename(name) || strings.TrimSpace(sha256Hex) == "" {
 		return nil
 	}
-	unlock := lockRapidOCRDir(dir)
-	defer unlock()
 	m, err := loadRapidOCRManifest(dir)
 	if err != nil || m.Files == nil {
 		m.Files = map[string]string{}
