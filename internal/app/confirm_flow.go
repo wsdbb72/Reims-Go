@@ -204,7 +204,7 @@ func (a *App) requestHostConfirm(ctx context.Context, broker *plugin.Broker, reg
 		prompt.PluginName = pluginID
 	}
 	if reg != nil {
-		if info, found := reg.Info(pluginID); found {
+		if info, found := reg.AuthSnapshot(pluginID); found {
 			if name := strings.TrimSpace(info.Name.Get(string(locale))); name != "" {
 				prompt.PluginName = name
 			}

@@ -432,14 +432,24 @@ func (s *SidecarSupervisor) registerReverseHostAPI(conn *RPCConn) {
 				return nil, &RPCError{Code: RPCMethodNotFound, Message: "method not found: " + method}
 			}
 			if broker != nil {
-				if method == "host/downloader.progress" {
+				switch {
+				case method == "host/downloader.progress":
 					// Progress frames are throttled per download by DownloaderHub
 					// and intentionally omitted from the Host API audit log.
 					if _, err := broker.CheckActive(pid); err != nil {
 						return nil, err
 					}
-				} else if err := broker.AuthorizeAll(pid, method, spec.Permissions); err != nil {
-					return nil, err
+				case len(spec.Permissions) == 0:
+					// Zero-permission supervisor calls (host/audit, host/vm.isRunning)
+					// may be invoked synchronously during onStartup plugin/initialize
+					// before Registry transitions the plugin from StateOff to StateActive.
+					if err := broker.AllowStartupOrActive(pid, method); err != nil {
+						return nil, err
+					}
+				default:
+					if err := broker.AuthorizeAll(pid, method, spec.Permissions); err != nil {
+						return nil, err
+					}
 				}
 			}
 			return run(ctx, raw)

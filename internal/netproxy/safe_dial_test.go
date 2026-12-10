@@ -120,18 +120,38 @@ func TestResolveLoopbackEndpointValidatesLocalhost(t *testing.T) {
 }
 
 func TestSafeDialContextSharesOverallDeadlineAcrossDNS(t *testing.T) {
+	// 1. Slow DNS alone expires the shared deadline.
 	dial := SafeDialContext(&net.Dialer{Timeout: 40 * time.Millisecond}, nil, func(ctx context.Context, _ string) ([]net.IPAddr, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
 	start := time.Now()
 	_, err := dial(context.Background(), "tcp", "slow.example:443")
-	elapsed := time.Since(start)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed > time.Second {
+	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("shared dial deadline took %v, expected ~40ms", elapsed)
+	}
+
+	// 2. Time spent in DNS lookup reduces the remaining budget for subsequent dial attempts.
+	var remainingAtDial time.Duration
+	dialWithBudget := safeDialContextWith(120*time.Millisecond, nil, func(ctx context.Context, _ string) ([]net.IPAddr, error) {
+		time.Sleep(60 * time.Millisecond)
+		return []net.IPAddr{{IP: net.ParseIP("1.1.1.1")}, {IP: net.ParseIP("8.8.8.8")}}, nil
+	}, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if dl, ok := ctx.Deadline(); ok {
+			remainingAtDial = time.Until(dl)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	_, err = dialWithBudget(context.Background(), "tcp", "budget.example:443")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("budget dial err = %v, want context.DeadlineExceeded", err)
+	}
+	if remainingAtDial <= 0 || remainingAtDial > 80*time.Millisecond {
+		t.Fatalf("remaining budget at dial = %v, want (0, 80ms] after 60ms DNS lookup out of 120ms total", remainingAtDial)
 	}
 }
 

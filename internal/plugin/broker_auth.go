@@ -162,3 +162,31 @@ func (b *Broker) AuthorizeAll(pluginID, method string, perms []string) error {
 	}
 	return b.consumeRate(pluginID, tag)
 }
+
+// AllowStartupOrActive authorizes zero-permission supervisor calls (such as
+// host/audit and host/vm.isRunning) that an onStartup Sidecar may invoke
+// synchronously during plugin/initialize, before Registry.Reconcile transitions
+// the entry from StateOff (Desired=true) to StateActive. Uses AuthSnapshot so
+// it never triggers the in-use probe, and consumes one rate-limit token.
+func (b *Broker) AllowStartupOrActive(pluginID, method string) error {
+	if b.reg == nil {
+		return errors.New("registry unavailable")
+	}
+	info, ok := b.reg.AuthSnapshot(pluginID)
+	if !ok {
+		return fmt.Errorf("unknown plugin %q", pluginID)
+	}
+	if info.NeedsApproval {
+		b.Audit(pluginID, "DENY", "unapproved plugin attempted Host API")
+		return fmt.Errorf("plugin %q requires high-risk permission approval", pluginID)
+	}
+	activating := info.Enabled && info.State == StateOff
+	if info.State != StateActive && info.State != StateDegraded && !activating {
+		return fmt.Errorf("plugin %q is not active (state=%s)", pluginID, info.State)
+	}
+	tag := method
+	if tag == "" {
+		tag = "host_api"
+	}
+	return b.consumeRate(pluginID, tag)
+}

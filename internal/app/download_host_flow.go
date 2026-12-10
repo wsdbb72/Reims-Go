@@ -152,8 +152,11 @@ func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopb
 		if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
 			return errors.New("redirect from HTTPS to plain HTTP is not allowed")
 		}
-		if allowLoopbackRedirect && allowedLoopback != nil && allowedLoopback.MatchesURL(req.URL) {
-			return nil
+		if allowedLoopback != nil && allowedLoopback.MatchesURL(req.URL) {
+			if allowLoopbackRedirect {
+				return nil
+			}
+			return errors.New("redirect to pinned loopback custom mirror is not allowed")
 		}
 		if err := rejectInternalHost(req.URL.Hostname()); err != nil {
 			return err

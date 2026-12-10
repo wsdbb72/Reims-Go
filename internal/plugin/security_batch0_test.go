@@ -269,3 +269,70 @@ func TestReverseHostAPIDoesNotDeadlockWhenInUseProbeReentersStartMu(t *testing.T
 		t.Fatalf("host/audit during startMu deadlock check failed: %v", err)
 	}
 }
+
+// TestOnStartupHandshakeHostAuditAllowedBeforeStateActive verifies that an
+// onStartup plugin can call host/audit synchronously during Activate (while its
+// state is still StateOff with Desired=true) without failing activation, while
+// disabled or unapproved plugins are still rejected.
+func TestOnStartupHandshakeHostAuditAllowedBeforeStateActive(t *testing.T) {
+	reg := NewRegistry(nil)
+	broker := NewBroker(PluginsLayout{Root: t.TempDir()}, reg, nil)
+
+	var sup *SidecarSupervisor
+	manifest := Manifest{
+		ID:      "vendor.onstartup",
+		Version: "1.0.0",
+		Name:    LocalizedText{EnUS: "OnStartup"},
+	}
+	if err := reg.Register(PluginDef{
+		Manifest: manifest,
+		Source:   SourceBuiltin,
+		Desired:  true,
+		Activate: func(ctx context.Context, _ *Scope) error {
+			// Verify state is not yet StateActive during Activate.
+			if st := reg.StateOf("vendor.onstartup"); st != StateOff {
+				t.Errorf("state during Activate = %s, want off", st)
+			}
+			hostRead, pluginWrite := net.Pipe()
+			pluginRead, hostWrite := net.Pipe()
+			hostConn := sidecarproc.NewRPCConn(hostRead, hostWrite)
+			pluginConn := sidecarproc.NewRPCConn(pluginRead, pluginWrite)
+			defer hostConn.Close()
+			defer pluginConn.Close()
+
+			sup = NewSidecarSupervisor(SidecarOptions{PluginID: "vendor.onstartup", Broker: broker, Registry: reg})
+			sup.registerReverseHostAPI(hostConn)
+
+			var out pluginproto.OKResult
+			return pluginConn.Call(ctx, "host/audit", pluginproto.AuditParams{Message: "startup-init"}, &out)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(PluginDef{
+		Manifest: Manifest{ID: "vendor.disabled", Version: "1.0.0", Name: LocalizedText{EnUS: "Disabled"}},
+		Source:   SourceBuiltin,
+		Desired:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(PluginDef{
+		Manifest:      Manifest{ID: "vendor.unapproved", Version: "1.0.0", Name: LocalizedText{EnUS: "Unapproved"}},
+		Source:        SourceLocal,
+		Desired:       true,
+		NeedsApproval: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg.Reconcile(context.Background())
+	if st := reg.StateOf("vendor.onstartup"); st != StateActive {
+		t.Fatalf("onStartup plugin state = %s, want active (host/audit during Activate failed?)", st)
+	}
+	if err := broker.AllowStartupOrActive("vendor.disabled", "host/audit"); err == nil {
+		t.Fatal("disabled plugin was allowed to call host/audit")
+	}
+	if err := broker.AllowStartupOrActive("vendor.unapproved", "host/audit"); err == nil {
+		t.Fatal("unapproved plugin was allowed to call host/audit")
+	}
+}

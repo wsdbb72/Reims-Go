@@ -86,7 +86,7 @@ func (a *App) requestElevation(ctx context.Context, kernel hostMethodHost, broke
 		PluginID: pluginID, PluginName: pluginID, Action: spec.Action,
 		NeedsReboot: spec.NeedsReboot, NeedsLogoff: spec.NeedsLogoff,
 	}
-	if info, found := reg.Info(pluginID); found {
+	if info, found := reg.AuthSnapshot(pluginID); found {
 		if name := strings.TrimSpace(info.Name.Get(string(locale))); name != "" {
 			prompt.PluginName = name
 		}

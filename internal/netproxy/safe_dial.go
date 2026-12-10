@@ -195,12 +195,21 @@ func SafeDialContext(base *net.Dialer, allowedLoopback *LoopbackEndpoint, lookup
 			keepAlive = base.KeepAlive
 		}
 	}
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupIPAddr
-	}
 	// Use a dialer with no per-attempt Timeout so dialCtx enforces one shared
 	// deadline across DNS lookup and all candidate address dials.
 	stepDialer := &net.Dialer{KeepAlive: keepAlive}
+	return safeDialContextWith(totalTimeout, allowedLoopback, lookup, stepDialer.DialContext)
+}
+
+func safeDialContextWith(
+	totalTimeout time.Duration,
+	allowedLoopback *LoopbackEndpoint,
+	lookup LookupHostFunc,
+	dialStep func(ctx context.Context, network, addr string) (net.Conn, error),
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -212,7 +221,7 @@ func SafeDialContext(base *net.Dialer, allowedLoopback *LoopbackEndpoint, lookup
 		if allowedLoopback != nil && allowedLoopback.MatchesHostPort(host, port) {
 			var lastErr error
 			for _, pinned := range allowedLoopback.Addrs {
-				conn, dialErr := stepDialer.DialContext(dialCtx, network, net.JoinHostPort(pinned.String(), port))
+				conn, dialErr := dialStep(dialCtx, network, net.JoinHostPort(pinned.String(), port))
 				if dialErr == nil {
 					return conn, nil
 				}
@@ -228,7 +237,7 @@ func SafeDialContext(base *net.Dialer, allowedLoopback *LoopbackEndpoint, lookup
 			if IsDisallowedPublicIP(ip) {
 				return nil, fmt.Errorf("connection to internal address %s is not allowed", ip)
 			}
-			return stepDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+			return dialStep(dialCtx, network, net.JoinHostPort(ip.String(), port))
 		}
 		ips, err := lookup(dialCtx, host)
 		if err != nil {
@@ -244,7 +253,7 @@ func SafeDialContext(base *net.Dialer, allowedLoopback *LoopbackEndpoint, lookup
 		}
 		var lastErr error
 		for _, ipAddr := range ips {
-			conn, dialErr := stepDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			conn, dialErr := dialStep(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
