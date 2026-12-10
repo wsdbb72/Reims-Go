@@ -194,3 +194,22 @@ func TestCheckUpdateChannels(t *testing.T) {
 		t.Fatal("KeepsPreviousInstall must be false for stable and true for alpha/dev")
 	}
 }
+
+func TestCheckUpdateNilClientPreservesGitHubHeaders(t *testing.T) {
+	var gotUA, gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotAccept = r.Header.Get("Accept")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	src := Source{APIBase: srv.URL, Repo: "Nwflower/Reims-Go"}
+	if _, err := src.CheckUpdate(context.Background(), "v0.2.8", ChannelStable); err != nil {
+		t.Fatalf("CheckUpdate with nil Client: %v", err)
+	}
+	if gotUA != "reims-go" || gotAccept != "application/vnd.github+json" {
+		t.Fatalf("headers = (UA=%q, Accept=%q), want (reims-go, application/vnd.github+json)", gotUA, gotAccept)
+	}
+}

@@ -662,7 +662,7 @@ func ParseShow(name, text string) VMDetail {
 			continue
 		}
 		// Keys are separated from values by 2+ spaces in `reims-ctl show`.
-		parts := regexp.MustCompile(`\s{2,}`).Split(line, 2)
+		parts := reShowCols.Split(line, 2)
 		if len(parts) != 2 {
 			continue
 		}
@@ -740,22 +740,22 @@ func ParseShow(name, text string) VMDetail {
 			d.NetworkSummary = strings.TrimSpace(reMac.ReplaceAllString(v, " (MAC configured)"))
 			d.Network = !strings.EqualFold(v, "off") && !strings.EqualFold(v, "none")
 			if d.SSHPort == 0 {
-				if m := regexp.MustCompile(`ssh on [^:]+:(\d+)`).FindStringSubmatch(v); len(m) == 2 {
+				if m := reShowSSHOn.FindStringSubmatch(v); len(m) == 2 {
 					d.SSHPort, _ = strconv.Atoi(m[1])
 				}
 			}
 		case "ssh":
-			if m := regexp.MustCompile(`(\d+)`).FindString(v); m != "" {
+			if m := reShowDigits.FindString(v); m != "" {
 				d.SSHPort, _ = strconv.Atoi(m)
 			}
 		case "logs":
 			d.Logs = strings.HasPrefix(strings.ToLower(v), "on")
-			if m := regexp.MustCompile(`\(([^)]+)\)`).FindStringSubmatch(v); len(m) == 2 {
+			if m := reShowParen.FindStringSubmatch(v); len(m) == 2 {
 				d.LogLevel = m[1]
 			}
 		case "stop timeout":
 			// "90 s", or "none: stop waits until the guest shuts down" for 0.
-			if m := regexp.MustCompile(`(\d+)`).FindString(v); m != "" {
+			if m := reShowDigits.FindString(v); m != "" {
 				d.StopTimeout, _ = strconv.Atoi(m)
 			} else if strings.HasPrefix(strings.ToLower(v), "none") {
 				d.StopTimeout = 0

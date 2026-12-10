@@ -20,6 +20,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/fetch"
 	"github.com/Nwflower/reims-go/internal/filelock"
 	"github.com/Nwflower/reims-go/internal/macos/applevz"
+	"github.com/Nwflower/reims-go/internal/netproxy"
 )
 
 // RestoreKind is the installer task/cache kind for Apple Silicon guests.
@@ -273,7 +274,7 @@ func verifyRestoreFile(ctx context.Context, path string, size int64, digest stri
 }
 
 func restoreHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := netproxy.NewTransport()
 	transport.DisableCompression = true
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	return &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {

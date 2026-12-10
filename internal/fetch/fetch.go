@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/downloader"
+	"github.com/Nwflower/reims-go/internal/netproxy"
 )
 
 var (
@@ -76,7 +77,7 @@ func clientOr(c *http.Client) *http.Client {
 	if c != nil {
 		return c
 	}
-	return http.DefaultClient
+	return netproxy.NewClient()
 }
 
 // ExpectedSum reads name's hash from the SHA256SUMS.txt at sumsURL

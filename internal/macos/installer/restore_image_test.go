@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Nwflower/reims-go/internal/macos/applevz"
 )
@@ -219,5 +220,31 @@ func TestRestoreCatalogRejectsUntrustedURLs(t *testing.T) {
 		if _, err := restoreFilename(r); err == nil {
 			t.Fatalf("catalog source accepted a mismatching build: %+v", r)
 		}
+	}
+}
+
+func TestRestoreHTTPClientUsesProxyAndPreservesCDNGuards(t *testing.T) {
+	c := restoreHTTPClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("Transport = %T, want *http.Transport", c.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("restoreHTTPClient must configure proxy resolution")
+	}
+	if !tr.DisableCompression {
+		t.Fatal("restoreHTTPClient must disable transparent compression for resume/digest stability")
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
+	req1, _ := http.NewRequest(http.MethodGet, "https://updates.cdn-apple.com/a/UniversalMac_27.2.1_26B131_Restore.ipsw", nil)
+	reqSame, _ := http.NewRequest(http.MethodGet, "https://updates.apple.com/b/UniversalMac_27.2.1_26B131_Restore.ipsw", nil)
+	reqDiff, _ := http.NewRequest(http.MethodGet, "https://updates.apple.com/b/Other.ipsw", nil)
+	if err := c.CheckRedirect(reqSame, []*http.Request{req1}); err != nil {
+		t.Fatalf("expected same-filename Apple CDN redirect to succeed: %v", err)
+	}
+	if err := c.CheckRedirect(reqDiff, []*http.Request{req1}); err == nil {
+		t.Fatal("expected different-filename redirect to be rejected")
 	}
 }

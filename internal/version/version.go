@@ -337,7 +337,7 @@ func (s Source) CheckUpdate(ctx context.Context, current, channel string) (Updat
 	info := UpdateInfo{Current: current, Channel: ch}
 	client := s.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = netproxy.NewClient()
 	}
 	url := fmt.Sprintf("%s/repos/%s/releases?per_page=100", strings.TrimRight(s.APIBase, "/"), s.Repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

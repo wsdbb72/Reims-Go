@@ -128,7 +128,7 @@ func (s Source) client() *http.Client {
 	if s.Client != nil {
 		return s.Client
 	}
-	return http.DefaultClient
+	return netproxy.NewClient()
 }
 
 func newRequest(ctx context.Context, url string) (*http.Request, error) {
