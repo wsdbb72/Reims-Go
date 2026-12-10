@@ -1,0 +1,173 @@
+package plugin
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Nwflower/reims-go/internal/downloader"
+	"github.com/Nwflower/reims-go/internal/plugin/sidecarproc"
+	"github.com/Nwflower/reims-go/pkg/pluginproto"
+)
+
+func TestL4EntriesScannerAndRisksCoverViewsImageSourcesAndFSPick(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "panel"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "panel", "ok.html"), []byte("<!doctype html><html></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := Manifest{
+		Schema:      ManifestSchemaVersion,
+		ID:          "vendor.l4check",
+		Version:       "1.0.0",
+		Name:          LocalizedText{EnUS: "L4 Check"},
+		Entry:         Entry{PanelDir: "panel"},
+		Permissions:   []string{"ui:slot", "fs:pick"},
+		Contributes: Contributes{
+			Views: []ViewContribution{
+				{ID: "v1", Location: "sidebar", Title: LocalizedText{EnUS: "V1"}, Entry: "missing-view.html"},
+			},
+			ImageSources: []ImageSourceContribution{
+				{ID: "img1", Title: LocalizedText{EnUS: "Img1"}, Entry: "missing-img.html"},
+				{ID: "native-img", Title: LocalizedText{EnUS: "Native"}, Native: "macos"},
+			},
+		},
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	report := ScanDirectory(dir, "", ScanOptions{})
+	var missing []string
+	for _, f := range report.HardFindings {
+		if f.Check == "missing-entry" {
+			missing = append(missing, f.Target)
+		}
+	}
+	if !slices.Contains(missing, "panel/missing-view.html") || !slices.Contains(missing, "panel/missing-img.html") {
+		t.Fatalf("missing-entry findings = %v, want both view and imageSource entries flagged", missing)
+	}
+
+	risks := ManifestRisks(manifest, TierL4)
+	if !slices.Contains(risks, RiskUI) || !slices.Contains(risks, RiskFiles) {
+		t.Fatalf("ManifestRisks = %v, want RiskUI and RiskFiles", risks)
+	}
+
+	title, detail := describePermission("fs:pick")
+	if title.EnUS == "fs:pick" || detail.ZhCN == "" {
+		t.Fatalf("describePermission(fs:pick) fell back to default: %+v / %+v", title, detail)
+	}
+}
+
+func TestAuthorizeAllChargesRateLimitOnceForMultiPermAndSupervisorRPC(t *testing.T) {
+	reg := NewRegistry(nil)
+	manifest := Manifest{
+		ID:          "vendor.rate",
+		Version:     "1.0.0",
+		Name:        LocalizedText{EnUS: "Rate Test"},
+		Permissions: []string{"vm:read", "log:read", "ui:notify"},
+	}
+	if err := reg.Register(PluginDef{
+		Manifest: manifest,
+		Source:   SourceBuiltin,
+		Desired:  true,
+		Activate: func(context.Context, *Scope) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Reconcile(context.Background())
+
+	broker := NewBroker(PluginsLayout{Root: t.TempDir()}, reg, nil)
+
+	// Multi-permission method (2 static perms) should consume exactly 1 token.
+	for i := 0; i < hostCallsPerSecond; i++ {
+		if err := broker.AuthorizeAll("vendor.rate", "host/vm.telemetry", []string{"vm:read", "log:read"}); err != nil {
+			t.Fatalf("call %d/%d rejected early (double-charged?): %v", i+1, hostCallsPerSecond, err)
+		}
+	}
+	if err := broker.AuthorizeAll("vendor.rate", "host/vm.telemetry", []string{"vm:read", "log:read"}); err == nil {
+		t.Fatal("call above rate limit was accepted")
+	}
+
+	// Supervisor reverse RPC for broker-owned host/notify should also charge 1 token, not 2.
+	broker2 := NewBroker(PluginsLayout{Root: t.TempDir()}, reg, nil)
+	sup := NewSidecarSupervisor(SidecarOptions{PluginID: "vendor.rate", Broker: broker2, Registry: reg})
+	hostRead, pluginWrite := net.Pipe()
+	pluginRead, hostWrite := net.Pipe()
+	hostConn := sidecarproc.NewRPCConn(hostRead, hostWrite)
+	pluginConn := sidecarproc.NewRPCConn(pluginRead, pluginWrite)
+	t.Cleanup(func() {
+		hostConn.Close()
+		pluginConn.Close()
+	})
+	sup.registerReverseHostAPI(hostConn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := 0; i < hostCallsPerSecond; i++ {
+		var out pluginproto.OKResult
+		if err := pluginConn.Call(ctx, "host/notify", pluginproto.NotifyParams{Title: "t", Body: "b"}, &out); err != nil {
+			t.Fatalf("host/notify call %d/%d failed early (double-charged?): %v", i+1, hostCallsPerSecond, err)
+		}
+	}
+	if err := pluginConn.Call(ctx, "host/notify", pluginproto.NotifyParams{Title: "t", Body: "b"}, nil); err == nil {
+		t.Fatal("host/notify call above rate limit was accepted")
+	}
+}
+
+func TestDownloaderProgressHubThrottlesBoundsAndDropsLateFrames(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	hub := newDownloaderProgressHub()
+	hub.now = func() time.Time { return now }
+
+	var got []downloader.Progress
+	id, unregister := hub.register(func(p downloader.Progress) {
+		got = append(got, p)
+	})
+
+	send := func(done, total int64, msg string) {
+		raw, _ := json.Marshal(map[string]any{
+			"download_id": id,
+			"done":        done,
+			"total":       total,
+			"speed_bps":   -10.0,
+			"connections": -2,
+			"message":     msg,
+		})
+		if _, err := hub.handleRPC(context.Background(), raw); err != nil {
+			t.Fatalf("handleRPC: %v", err)
+		}
+	}
+
+	// First frame emits, clamps negatives, strips controls and bounds message length.
+	send(-5, 100, strings.Repeat("a", 300)+"\n")
+	// Immediate second intermediate frame within minInterval is throttled.
+	now = now.Add(10 * time.Millisecond)
+	send(20, 100, "throttled")
+	// Final frame (done >= total) bypasses throttle.
+	now = now.Add(10 * time.Millisecond)
+	send(100, 100, "done")
+	// Late frame after unregister is dropped.
+	unregister()
+	now = now.Add(time.Second)
+	send(100, 100, "late")
+
+	if len(got) != 2 {
+		t.Fatalf("received %d frames, want 2: %+v", len(got), got)
+	}
+	if got[0].Done != 0 || got[0].SpeedBPS != 0 || got[0].Connections != 0 || len(got[0].Message) != downloaderProgressMaxMessage {
+		t.Fatalf("first frame not clamped/bounded: %+v", got[0])
+	}
+	if got[1].Done != 100 || got[1].Message != "done" {
+		t.Fatalf("final frame = %+v", got[1])
+	}
+}

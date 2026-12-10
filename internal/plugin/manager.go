@@ -565,9 +565,6 @@ func (m *Manager) buildSidecarActivator(man Manifest, exePath string, blockingAl
 		)
 		if len(man.Contributes.Downloaders) > 0 {
 			dlHub = newDownloaderProgressHub()
-			extraHandlers = map[string]RPCRequestHandler{
-				"host/downloader.progress": dlHub.handleRPC,
-			}
 		}
 		if m.opts.HostHandlers != nil {
 			if extraHandlers == nil {
@@ -588,6 +585,7 @@ func (m *Manager) buildSidecarActivator(man Manifest, exePath string, blockingAl
 			Registry:      m.registry,
 			IdleTimeout:   5 * time.Minute,
 			ExtraHandlers: extraHandlers,
+			DownloaderHub: dlHub,
 			OnExit: func() {
 				if m.opts.OnSidecarStopped != nil {
 					m.opts.OnSidecarStopped(pid)

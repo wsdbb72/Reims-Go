@@ -1199,23 +1199,8 @@ func (a *App) PanelBridgeCall(pluginID, method string, params map[string]any) (a
 	if mgr == nil {
 		return nil, errors.New("plugin manager not initialized")
 	}
-	hasPanel := false
-	for _, p := range mgr.Registry().Panels("") {
-		if p.PluginID == pluginID {
-			hasPanel = true
-			break
-		}
-	}
-	if !hasPanel {
-		for _, view := range mgr.Registry().Views("") {
-			if view.PluginID == pluginID {
-				hasPanel = true
-				break
-			}
-		}
-	}
-	if !hasPanel {
-		return nil, fmt.Errorf("plugin %q has no active panel or view", pluginID)
+	if !mgr.Registry().HasActiveL4Surface(pluginID) {
+		return nil, fmt.Errorf("plugin %q has no active panel, view, or image source", pluginID)
 	}
 	method, spec, known := plugin.ResolveBridgeMethod(method)
 	if !known {

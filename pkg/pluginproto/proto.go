@@ -88,6 +88,10 @@ var HostMethods = map[string]MethodSpec{
 		Status: StatusStable, Feature: "host.download",
 		Summary: "Cancel one of this plugin's downloads.",
 	},
+	"host/downloader.progress": {
+		Status: StatusStable, Feature: "host.downloader.progress",
+		Summary: "Report progress for an in-flight downloader/download call from an active downloader plugin.",
+	},
 	"host/secret.materialize": {
 		Status: StatusStable, Permissions: []string{"driver:vm", "fs:vm_dir"}, Feature: "host.secret.materialize",
 		Summary: "Have the host write one secret setting into a VM folder without revealing it.",

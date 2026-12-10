@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
 	"github.com/Nwflower/reims-go/internal/plugin"
 )
@@ -280,6 +282,62 @@ func TestPanelNetFetchAndRedirectAuthorization(t *testing.T) {
 	})}
 	if _, err := panelNetFetchWithClient(mgr, "vendor.panel", map[string]any{"url": "https://example.com/start"}, redirectClient); err == nil {
 		t.Fatal("redirect bypassed origin authorization")
+	}
+
+	// Explicit origin syntax (net:https://host:port) must match exact port and still reject plain HTTP.
+	originApp := newPanelBridgeTestApp(t, "net:https://api.example.com:8443", "net:http://127.0.0.1")
+	if _, err := panelNetFetchWithClient(originApp.pluginMgr, "vendor.panel", map[string]any{"url": "https://api.example.com:8443/v1", "responseType": "json"}, client); err != nil {
+		t.Fatalf("explicit origin with port was rejected: %v", err)
+	}
+	if _, err := panelNetFetchWithClient(originApp.pluginMgr, "vendor.panel", map[string]any{"url": "https://api.example.com:9443/v1"}, client); err == nil {
+		t.Fatal("wrong port matched explicit net:https://host:port permission")
+	}
+	if _, err := panelNetFetchWithClient(originApp.pluginMgr, "vendor.panel", map[string]any{"url": "http://127.0.0.1/local"}, client); err == nil {
+		t.Fatal("panel net.fetch allowed plain HTTP loopback URL")
+	}
+}
+
+func TestPanelBridgeAllowsImageSourceOnlyPlugin(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataRoot = t.TempDir()
+	mgr, err := plugin.NewManager(plugin.ManagerOptions{DataRoot: cfg.DataRoot, HostVersion: "0.0.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	registerSource := func(id string, src plugin.ImageSourceContribution) {
+		def := plugin.PluginDef{
+			Manifest: plugin.Manifest{
+				ID:      id,
+				Version: "1.0.0",
+				Name:    plugin.LocalizedText{EnUS: id},
+				Entry:   plugin.Entry{PanelDir: "panel"},
+				Contributes: plugin.Contributes{
+					ImageSources: []plugin.ImageSourceContribution{src},
+				},
+			},
+			Source:  plugin.SourceBuiltin,
+			Desired: true,
+			Activate: func(_ context.Context, sc *plugin.Scope) error {
+				mgr.Registry().RegisterImageSource(sc, src)
+				return nil
+			},
+		}
+		if err := mgr.Registry().Register(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registerSource("vendor.imgsrc", plugin.ImageSourceContribution{ID: "s1", Title: plugin.LocalizedText{EnUS: "S1"}, Entry: "index.html"})
+	registerSource("vendor.nativeonly", plugin.ImageSourceContribution{ID: "n1", Title: plugin.LocalizedText{EnUS: "N1"}, Native: "macos"})
+	mgr.Registry().Reconcile(context.Background())
+
+	a := &App{cfg: cfg, pluginMgr: mgr}
+	if _, err := a.PanelBridgeCall("vendor.imgsrc", "hello", nil); err != nil {
+		t.Fatalf("iframe imageSource-only plugin rejected by PanelBridgeCall: %v", err)
+	}
+	if _, err := a.PanelBridgeCall("vendor.nativeonly", "hello", nil); err == nil {
+		t.Fatal("native-only imageSource plugin without iframe should be rejected")
 	}
 }
 

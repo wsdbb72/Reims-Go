@@ -33,6 +33,7 @@ type SidecarOptions struct {
 	MemLimitBytes  uintptr       // optional Windows Job Object memory cap (L2)
 	MaxRestarts    int           // circuit breaker threshold (default 3)
 	ExtraHandlers  map[string]RPCRequestHandler
+	DownloaderHub  *downloaderProgressHub
 	LocaleProvider func() (string, []string, map[string]string) // returns (locale, fallbackChain, mergedBundle)
 	// OnExit runs whenever a Sidecar process goes away, whether it crashed or
 	// was stopped, so the embedder can undo state only that process could undo.
@@ -324,7 +325,7 @@ func (s *SidecarSupervisor) reverseHostAPIHandlers() map[string]func(context.Con
 			if err != nil {
 				return nil, err
 			}
-			return pluginproto.OKResult{OK: true}, broker.Notify(pid, req.Title, req.Body)
+			return pluginproto.OKResult{OK: true}, broker.notifyChecked(pid, req.Title, req.Body)
 		},
 		"host/audit": func(_ context.Context, raw json.RawMessage) (any, error) {
 			req, err := pluginproto.DecodeParams[pluginproto.AuditParams]("host/audit", raw, false)
@@ -332,12 +333,15 @@ func (s *SidecarSupervisor) reverseHostAPIHandlers() map[string]func(context.Con
 				return nil, err
 			}
 			if broker != nil {
-				if !broker.allowRate(pid) {
-					return nil, fmt.Errorf("plugin %q exceeded audit rate limit", pid)
-				}
 				broker.Audit(pid, "PLUGIN", req.Message)
 			}
 			return pluginproto.OKResult{OK: true}, nil
+		},
+		"host/downloader.progress": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			if s.opts.DownloaderHub == nil {
+				return nil, fmt.Errorf("plugin %q is not an active downloader", pid)
+			}
+			return s.opts.DownloaderHub.handleRPC(ctx, raw)
 		},
 		"host/vm.spawn": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if broker == nil {
@@ -364,7 +368,7 @@ func (s *SidecarSupervisor) reverseHostAPIHandlers() map[string]func(context.Con
 					ref.Name = req.VMName
 				}
 			}
-			vmPID, err := broker.SpawnManagedVMProcessWithRef(ctx, pid, ref, req.ExePath, req.Args, req.WorkDir, req.Env)
+			vmPID, err := broker.spawnManagedVMProcessChecked(ctx, pid, ref, req.ExePath, req.Args, req.WorkDir, req.Env)
 			if err != nil {
 				return nil, err
 			}
@@ -379,9 +383,9 @@ func (s *SidecarSupervisor) reverseHostAPIHandlers() map[string]func(context.Con
 				return nil, err
 			}
 			if req.Ref != nil {
-				return pluginproto.OKResult{OK: true}, broker.StopManagedVMProcessByRef(pid, *req.Ref)
+				return pluginproto.OKResult{OK: true}, broker.stopManagedVMProcessByRefChecked(pid, *req.Ref)
 			}
-			return pluginproto.OKResult{OK: true}, broker.StopManagedVMProcess(pid, req.PID)
+			return pluginproto.OKResult{OK: true}, broker.stopManagedVMProcessChecked(pid, req.PID)
 		},
 		"host/vm.isRunning": func(_ context.Context, raw json.RawMessage) (any, error) {
 			if broker == nil {
@@ -404,7 +408,7 @@ func (s *SidecarSupervisor) reverseHostAPIHandlers() map[string]func(context.Con
 			if err != nil {
 				return nil, err
 			}
-			if err := broker.ReportVMState(pid, rep); err != nil {
+			if err := broker.reportVMStateChecked(pid, rep); err != nil {
 				return nil, err
 			}
 			return pluginproto.OKResult{OK: true}, nil
@@ -416,9 +420,9 @@ func (s *SidecarSupervisor) registerReverseHostAPI(conn *RPCConn) {
 	pid := s.opts.PluginID
 	broker := s.opts.Broker
 
-	// Every method authorizes from the contract catalog, so a permission can
-	// never drift from the method it guards. The broker repeats the check for
-	// the calls it owns.
+	// Every method authorizes from the contract catalog once per request (1
+	// rate-limit token), so permissions never drift and multi-permission or
+	// broker-owned methods never double-charge the rate bucket.
 	handlers := s.reverseHostAPIHandlers()
 	for _, method := range ReverseHostAPIMethods() {
 		run := handlers[method]
@@ -428,13 +432,14 @@ func (s *SidecarSupervisor) registerReverseHostAPI(conn *RPCConn) {
 				return nil, &RPCError{Code: RPCMethodNotFound, Message: "method not found: " + method}
 			}
 			if broker != nil {
-				for _, perm := range spec.Permissions {
-					if perm == pluginproto.OriginPermission {
-						continue
-					}
-					if err := broker.Authorize(pid, perm); err != nil {
+				if method == "host/downloader.progress" {
+					// Progress frames are throttled per download by DownloaderHub
+					// and intentionally omitted from the Host API audit log.
+					if _, err := broker.CheckActive(pid); err != nil {
 						return nil, err
 					}
+				} else if err := broker.AuthorizeAll(pid, method, spec.Permissions); err != nil {
+					return nil, err
 				}
 			}
 			return run(ctx, raw)

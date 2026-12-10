@@ -33,15 +33,7 @@ func authorizeHostMethod(host hostMethodHost, pluginID, method string) error {
 	if host == nil || host.Broker() == nil {
 		return errors.New("plugin manager is unavailable")
 	}
-	for _, perm := range spec.Permissions {
-		if perm == pluginproto.OriginPermission {
-			continue
-		}
-		if err := host.Broker().Authorize(pluginID, perm); err != nil {
-			return err
-		}
-	}
-	return nil
+	return host.Broker().AuthorizeAll(pluginID, method, spec.Permissions)
 }
 
 // strictHostParams reports whether requests of pluginID to method are decoded

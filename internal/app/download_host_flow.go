@@ -106,7 +106,7 @@ func isHex64(s string) bool {
 // private network, so a redirect cannot reach services behind the firewall.
 func rejectInternalHost(host string) error {
 	check := func(ip net.IP) error {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		if netproxy.IsDisallowedPublicIP(ip) {
 			return fmt.Errorf("redirect to the internal address %s is not allowed", ip)
 		}
 		return nil
@@ -130,27 +130,37 @@ func rejectInternalHost(host string) error {
 
 // safeDownloadClient follows at most ten redirects, never from HTTPS to plain
 // HTTP, and, unless allowLoopbackInternal is true and the first URL was
-// loopback, never to an internal address. connectTimeout > 0 tightens
+// loopback, never to an internal address (enforced at both redirect check and
+// actual dial time via netproxy.SafeTransport). connectTimeout > 0 tightens
 // dial/TLS/header timeouts for fast mirror failover.
 func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopbackInternal bool) *http.Client {
-	tr := netproxy.NewTransport()
-	if connectTimeout > 0 {
-		tr.DialContext = (&net.Dialer{
-			Timeout:   connectTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-		tr.TLSHandshakeTimeout = connectTimeout
-		if connectTimeout < tr.ResponseHeaderTimeout {
-			tr.ResponseHeaderTimeout = connectTimeout * 2
+	allowInternal := false
+	exactLoopbackAddr := ""
+	if parsed, err := url.Parse(strings.TrimSpace(initial)); err == nil && parsed != nil {
+		host := parsed.Hostname()
+		if plugin.IsLoopbackHost(host) {
+			if allowLoopbackInternal {
+				allowInternal = true
+			} else if ip := net.ParseIP(host); ip != nil {
+				port := parsed.Port()
+				if port == "" {
+					if strings.EqualFold(parsed.Scheme, "https") {
+						port = "443"
+					} else {
+						port = "80"
+					}
+				}
+				exactLoopbackAddr = net.JoinHostPort(ip.String(), port)
+			}
 		}
+	}
+	var tr *http.Transport
+	if exactLoopbackAddr != "" {
+		tr = netproxy.SafeTransportAllowingExactLoopback(connectTimeout, exactLoopbackAddr)
+	} else {
+		tr = netproxy.SafeTransport(connectTimeout, allowInternal)
 	}
 	client := &http.Client{Transport: netproxy.WrapRoundTripper(tr)}
-	allowInternal := false
-	if allowLoopbackInternal {
-		if u, err := parseURLHost(initial); err == nil {
-			allowInternal = plugin.IsLoopbackHost(u)
-		}
-	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= downloadMaxRedirects {
 			return errors.New("too many redirects")
@@ -172,14 +182,6 @@ func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopb
 		return nil
 	}
 	return client
-}
-
-func parseURLHost(raw string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
-	if err != nil {
-		return "", err
-	}
-	return req.URL.Hostname(), nil
 }
 
 // resolveExpectedSum reads a SHA-256 from a checksum document: a sums file

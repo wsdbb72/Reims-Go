@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,31 +25,19 @@ func authorizePanelNetURL(mgr *plugin.Manager, pluginID, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	u, err := url.Parse(clean)
-	if err != nil {
-		return err
-	}
-	info, ok := mgr.Registry().Info(pluginID)
-	if !ok {
-		return fmt.Errorf("unknown plugin %q", pluginID)
-	}
-	for _, permission := range info.Permissions {
-		if !strings.HasPrefix(permission.Name, "net:") {
-			continue
-		}
-		host := strings.TrimPrefix(permission.Name, "net:")
-		if strings.EqualFold(host, u.Host) || strings.EqualFold(host, u.Hostname()) {
-			return mgr.Broker().Authorize(pluginID, permission.Name)
-		}
-	}
-	return fmt.Errorf("plugin %q has not declared net:%s", pluginID, u.Host)
+	// Panel net.fetch remains strictly HTTPS-only (validated above) while
+	// delegating origin/port matching, approval, rate limiting and audit logging
+	// to the plugin Broker so both legacy `net:host[:port]` and explicit
+	// `net:https://host[:port]` declarations behave identically.
+	return mgr.Broker().AuthorizeNetOrigin(pluginID, clean)
 }
 
 func panelNetFetch(mgr *plugin.Manager, pluginID string, params map[string]any) (any, error) {
-	// Keep plugin panel HTTP fetches strictly bound to plugin-declared net:<host>
-	// origins and headers rather than routing them through a GitHub file mirror.
+	// Keep plugin panel HTTP fetches strictly bound to plugin-declared origins,
+	// dial-time public IP validation, and fail-closed proxy enforcement rather
+	// than routing them through a GitHub file mirror.
 	client := &http.Client{
-		Transport: netproxy.NewTransport(),
+		Transport: netproxy.SafeTransport(0, false),
 		Timeout:   30 * time.Second,
 	}
 	return panelNetFetchWithClient(mgr, pluginID, params, client)

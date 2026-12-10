@@ -208,59 +208,6 @@ func vmRefMapKey(driverID, name string) string {
 	return strings.ToLower(strings.TrimSpace(driverID)) + "\x00" + strings.ToLower(strings.TrimSpace(name))
 }
 
-// Authorize verifies that pluginID is active, holds perm (and has approved it
-// when medium/high risk), and is within its rate limit (§7.1, §7.3).
-func (b *Broker) Authorize(pluginID, perm string) error {
-	if ClassifyPermission(perm) == PermForbidden {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("forbidden permission %q", perm))
-		return fmt.Errorf("permission %q does not exist or is forbidden", perm)
-	}
-	if b.reg == nil {
-		return errors.New("registry unavailable")
-	}
-	info, ok := b.reg.Info(pluginID)
-	if !ok {
-		return fmt.Errorf("unknown plugin %q", pluginID)
-	}
-	if info.State != StateActive && info.State != StateDegraded {
-		return fmt.Errorf("plugin %q is not active (state=%s)", pluginID, info.State)
-	}
-	if info.NeedsApproval {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("unapproved plugin attempted %q", perm))
-		return fmt.Errorf("plugin %q requires high-risk permission approval", pluginID)
-	}
-	declared := false
-	for _, p := range info.Permissions {
-		if p.Name == perm {
-			declared = true
-			break
-		}
-	}
-	if !declared {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("undeclared permission %q", perm))
-		return fmt.Errorf("plugin %q lacks permission %q", pluginID, perm)
-	}
-	if ClassifyPermission(perm) == PermHigh && info.Source != SourceBuiltin && info.Source != SourceBundled {
-		approved := false
-		for _, ap := range info.ApprovedPermissions {
-			if ap == perm {
-				approved = true
-				break
-			}
-		}
-		if !approved {
-			b.Audit(pluginID, "DENY", fmt.Sprintf("unapproved high-risk permission %q", perm))
-			return fmt.Errorf("plugin %q has not approved high-risk permission %q", pluginID, perm)
-		}
-	}
-	// Rate limit: max 120 Host API calls / second per plugin.
-	if !b.allowRate(pluginID) {
-		b.Audit(pluginID, "RATE_LIMIT", perm)
-		return fmt.Errorf("plugin %q exceeded Host API rate limit", pluginID)
-	}
-	return nil
-}
-
 // AllowRate checks that pluginID is active and within its 120 req/s Host API
 // rate window (used for zero-permission read-only calls such as i18n.getBundle).
 func (b *Broker) AllowRate(pluginID string) error {
@@ -374,6 +321,10 @@ func (b *Broker) Notify(pluginID, title, body string) error {
 	if err := b.Authorize(pluginID, "ui:notify"); err != nil {
 		return err
 	}
+	return b.notifyChecked(pluginID, title, body)
+}
+
+func (b *Broker) notifyChecked(pluginID, title, body string) error {
 	b.Audit(pluginID, "NOTIFY", title+": "+body)
 	b.mu.Lock()
 	fn := b.onNotify
@@ -431,6 +382,10 @@ func (b *Broker) SpawnManagedVMProcessWithRef(ctx context.Context, pluginID stri
 	if err := b.Authorize(pluginID, "process:spawn"); err != nil {
 		return 0, err
 	}
+	return b.spawnManagedVMProcessChecked(ctx, pluginID, ref, exePath, args, workDir, env)
+}
+
+func (b *Broker) spawnManagedVMProcessChecked(ctx context.Context, pluginID string, ref VMRef, exePath string, args []string, workDir string, env []string) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -616,6 +571,10 @@ func (b *Broker) StopManagedVMProcess(pluginID string, pid int) error {
 	if err := b.Authorize(pluginID, "vm:control"); err != nil {
 		return err
 	}
+	return b.stopManagedVMProcessChecked(pluginID, pid)
+}
+
+func (b *Broker) stopManagedVMProcessChecked(pluginID string, pid int) error {
 	b.mu.Lock()
 	mp := b.procs[pid]
 	b.mu.Unlock()
@@ -633,6 +592,10 @@ func (b *Broker) StopManagedVMProcessByRef(pluginID string, ref VMRef) error {
 	if err := b.Authorize(pluginID, "vm:control"); err != nil {
 		return err
 	}
+	return b.stopManagedVMProcessByRefChecked(pluginID, ref)
+}
+
+func (b *Broker) stopManagedVMProcessByRefChecked(pluginID string, ref VMRef) error {
 	driverID, err := b.resolveRefDriver(pluginID, ref.DriverID)
 	if err != nil {
 		return err
@@ -758,6 +721,10 @@ func (b *Broker) ReportVMState(pluginID string, rep ReportedVMState) error {
 	if err := b.Authorize(pluginID, "driver:vm"); err != nil {
 		return err
 	}
+	return b.reportVMStateChecked(pluginID, rep)
+}
+
+func (b *Broker) reportVMStateChecked(pluginID string, rep ReportedVMState) error {
 	driverID, err := b.resolveRefDriver(pluginID, rep.Ref.DriverID)
 	if err != nil {
 		return err

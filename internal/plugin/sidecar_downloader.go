@@ -4,36 +4,89 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Nwflower/reims-go/internal/downloader"
 )
 
+const (
+	downloaderProgressMinInterval = 50 * time.Millisecond
+	downloaderProgressMaxMessage  = 256
+	downloaderProgressMaxIDLen    = 64
+)
+
+type downloaderProgressEntry struct {
+	mu       sync.Mutex
+	closed   bool
+	lastEmit time.Time
+	cb       func(downloader.Progress)
+}
+
 // downloaderProgressHub routes `host/downloader.progress` callbacks emitted by
-// an L3 sidecar process back to the matching in-flight Download call.
+// an active L3 downloader sidecar process back to the matching in-flight
+// Download call. Updates are field-bounded, rate-throttled, and serialized
+// against unregistration so late frames after completion or cancellation never
+// invoke callbacks.
 type downloaderProgressHub struct {
-	mu  sync.RWMutex
-	seq atomic.Uint64
-	cbs map[string]func(downloader.Progress)
+	mu          sync.RWMutex
+	seq         atomic.Uint64
+	cbs         map[string]*downloaderProgressEntry
+	minInterval time.Duration
+	now         func() time.Time
 }
 
 func newDownloaderProgressHub() *downloaderProgressHub {
-	return &downloaderProgressHub{cbs: make(map[string]func(downloader.Progress))}
+	return &downloaderProgressHub{
+		cbs:         make(map[string]*downloaderProgressEntry),
+		minInterval: downloaderProgressMinInterval,
+		now:         time.Now,
+	}
 }
 
 func (h *downloaderProgressHub) register(cb func(downloader.Progress)) (string, func()) {
 	id := fmt.Sprintf("dl-%d", h.seq.Add(1))
+	var entry *downloaderProgressEntry
 	if cb != nil {
+		entry = &downloaderProgressEntry{cb: cb}
 		h.mu.Lock()
-		h.cbs[id] = cb
+		h.cbs[id] = entry
 		h.mu.Unlock()
 	}
 	return id, func() {
 		h.mu.Lock()
 		delete(h.cbs, id)
 		h.mu.Unlock()
+		if entry != nil {
+			entry.mu.Lock()
+			entry.closed = true
+			entry.cb = nil
+			entry.mu.Unlock()
+		}
 	}
+}
+
+func clampProgressMessage(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if len(s) <= downloaderProgressMaxMessage {
+		return s
+	}
+	cut := downloaderProgressMaxMessage
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func (h *downloaderProgressHub) handleRPC(_ context.Context, raw json.RawMessage) (any, error) {
@@ -48,18 +101,46 @@ func (h *downloaderProgressHub) handleRPC(_ context.Context, raw json.RawMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return nil, err
 	}
-	h.mu.RLock()
-	cb := h.cbs[msg.DownloadID]
-	h.mu.RUnlock()
-	if cb != nil {
-		cb(downloader.Progress{
-			Done:        msg.Done,
-			Total:       msg.Total,
-			SpeedBPS:    msg.SpeedBPS,
-			Connections: msg.Connections,
-			Message:     msg.Message,
-		})
+	if msg.DownloadID == "" || len(msg.DownloadID) > downloaderProgressMaxIDLen {
+		return map[string]any{"ok": true}, nil
 	}
+	h.mu.RLock()
+	entry := h.cbs[msg.DownloadID]
+	h.mu.RUnlock()
+	if entry == nil {
+		return map[string]any{"ok": true}, nil
+	}
+	if msg.Done < 0 {
+		msg.Done = 0
+	}
+	if msg.Total < 0 {
+		msg.Total = 0
+	}
+	if msg.SpeedBPS < 0 {
+		msg.SpeedBPS = 0
+	}
+	if msg.Connections < 0 {
+		msg.Connections = 0
+	}
+	progress := downloader.Progress{
+		Done:        msg.Done,
+		Total:       msg.Total,
+		SpeedBPS:    msg.SpeedBPS,
+		Connections: msg.Connections,
+		Message:     clampProgressMessage(msg.Message),
+	}
+	now := h.now()
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.closed || entry.cb == nil {
+		return map[string]any{"ok": true}, nil
+	}
+	isFinal := progress.Total > 0 && progress.Done >= progress.Total
+	if !entry.lastEmit.IsZero() && !isFinal && h.minInterval > 0 && now.Sub(entry.lastEmit) < h.minInterval {
+		return map[string]any{"ok": true}, nil
+	}
+	entry.lastEmit = now
+	entry.cb(progress)
 	return map[string]any{"ok": true}, nil
 }
 

@@ -35,6 +35,7 @@ func ManifestRisks(m Manifest, tier Tier) []string {
 	}
 	c := m.Contributes
 	if len(c.Themes) > 0 || len(c.UIScripts) > 0 || len(c.Locales) > 0 || len(c.Panels) > 0 ||
+		len(c.Views) > 0 || len(c.ImageSources) > 0 ||
 		len(c.Menus) > 0 || len(c.VMCards) > 0 || len(c.StatusItems) > 0 || len(c.SettingsPages) > 0 ||
 		strings.TrimSpace(m.L10n) != "" {
 		set[RiskUI] = true
@@ -95,7 +96,7 @@ func addPermissionRisks(set map[string]bool, perm string) {
 	switch p {
 	case "runtime:source":
 		set[RiskNetwork] = true
-	case "fs:vm_dir", "fs:shared":
+	case "fs:vm_dir", "fs:shared", "fs:pick":
 		set[RiskFiles] = true
 	case "vm:control", "vm:screen", "qmp:write", "driver:vm", "runtime:provider", "process:spawn", "vm:intent":
 		set[RiskVM] = true
