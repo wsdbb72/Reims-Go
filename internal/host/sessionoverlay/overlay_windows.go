@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/Nwflower/reims-go/internal/host"
 )
 
 const (
@@ -175,7 +177,6 @@ var (
 	wndProcCB       = syscall.NewCallback(overlayWndProc)
 	passiveWndCB    = syscall.NewCallback(passiveWndProc)
 	shieldWndProcCB = syscall.NewCallback(shieldWndProc)
-	enumFindCB      = syscall.NewCallback(enumFindOwnerProc)
 	winEventCB      = syscall.NewCallback(winEventHookProc)
 )
 
@@ -658,78 +659,16 @@ func (e *entry) ensureOwnerHooks(hwnd uintptr, pid uint32) {
 	}
 }
 
-var (
-	enumFindMu   sync.Mutex
-	enumFindPID  uint32
-	enumFindHWND uintptr
-	enumFindArea int64
-)
-
-func candidateOwnerArea(hwnd uintptr, targetPID uint32) (int64, bool) {
-	if hwnd == 0 || targetPID == 0 {
-		return 0, false
-	}
-	var pid uint32
-	_, _, _ = procGetWindowPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid != targetPID {
-		return 0, false
-	}
-	vis, _, _ := procIsWindowVisible.Call(hwnd)
-	if vis == 0 {
-		return 0, false
-	}
-	// Skip owned tool/popup windows.
-	if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
-		return 0, false
-	}
-	// Skip standard Win32 dialogs / MessageBoxes (#32770) and our own overlay windows.
-	var cls [64]uint16
-	if n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&cls[0])), uintptr(len(cls))); n > 0 {
-		name := syscall.UTF16ToString(cls[:n])
-		if name == "#32770" || strings.HasPrefix(name, "ReimsGoAgent") {
-			return 0, false
-		}
-	}
-	// Skip tiny invisible helper windows that cannot host the VM display.
-	var cr winRect
-	if ok, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); ok == 0 || cr.Right < 200 || cr.Bottom < 120 {
-		return 0, false
-	}
-	return int64(cr.Right) * int64(cr.Bottom), true
-}
-
-func isCandidateOwnerWindow(hwnd uintptr, targetPID uint32) bool {
-	_, ok := candidateOwnerArea(hwnd, targetPID)
-	return ok
-}
-
-func enumFindOwnerProc(hwnd, _ uintptr) uintptr {
-	area, ok := candidateOwnerArea(hwnd, enumFindPID)
-	if !ok {
-		return 1
-	}
-	if area > enumFindArea {
-		enumFindArea = area
-		enumFindHWND = hwnd
-	}
-	return 1
-}
-
 func findOwnerWindow(pid uint32) uintptr {
 	if pid == 0 {
 		return 0
 	}
-	// Fast path: prefer the foreground window if it already belongs to pid.
-	if fg, _, _ := procGetForegroundWindow.Call(); isCandidateOwnerWindow(fg, pid) {
-		return fg
-	}
-	enumFindMu.Lock()
-	defer enumFindMu.Unlock()
-	enumFindPID = pid
-	enumFindHWND = 0
-	enumFindArea = 0
-	_, _, _ = procEnumWindows.Call(enumFindCB, 0)
-	return enumFindHWND
+	return host.FindProcessDisplayWindow([]uint32{pid}, host.DisplayWindowFilter{
+		MinWidth:             200,
+		MinHeight:            120,
+		ExcludeClassPrefixes: []string{"ReimsGoAgent"},
+		PreferLargestArea:    true,
+	})
 }
 
 func (e *entry) isOverlayWindow(h uintptr) bool {

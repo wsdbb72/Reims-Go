@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/Nwflower/reims-go/internal/i18n"
+	"github.com/Nwflower/reims-go/pkg/winui"
 )
 
 var (
@@ -25,12 +26,9 @@ var (
 	brushColor            = gdi.NewProc("SetDCBrushColor")
 	textColor             = gdi.NewProc("SetTextColor")
 	bkMode                = gdi.NewProc("SetBkMode")
-	setDIBitsToDevice     = gdi.NewProc("SetDIBitsToDevice")
-	createFontIndirectW   = gdi.NewProc("CreateFontIndirectW")
-	createRoundRectRgn    = gdi.NewProc("CreateRoundRectRgn")
-	enumFontFamiliesExW   = gdi.NewProc("EnumFontFamiliesExW")
-	getTextExtentExPointW = gdi.NewProc("GetTextExtentExPointW")
-	gdiFlush              = gdi.NewProc("GdiFlush")
+	setDIBitsToDevice  = gdi.NewProc("SetDIBitsToDevice")
+	createRoundRectRgn = gdi.NewProc("CreateRoundRectRgn")
+	gdiFlush           = gdi.NewProc("GdiFlush")
 	saveDC                = gdi.NewProc("SaveDC")
 	restoreDC             = gdi.NewProc("RestoreDC")
 
@@ -52,7 +50,6 @@ var (
 	endPaint          = user32.NewProc("EndPaint")
 	getDC             = user32.NewProc("GetDC")
 	releaseDC         = user32.NewProc("ReleaseDC")
-	getDpiForWindow   = user32.NewProc("GetDpiForWindow")
 	dwmSetWindowAttr  = dwmapi.NewProc("DwmSetWindowAttribute")
 	setWindowSubclass = comctl32.NewProc("SetWindowSubclass")
 	removeSubclass    = comctl32.NewProc("RemoveWindowSubclass")
@@ -302,20 +299,15 @@ func cleanupPanelState(hwnd uintptr) {
 
 // DPI scaling helpers (CSS px -> physical window pixels).
 func windowDPI(hwnd uintptr) int32 {
-	if hwnd != 0 && getDpiForWindow.Find() == nil {
-		if d, _, _ := getDpiForWindow.Call(hwnd); d >= 96 {
-			return int32(d)
-		}
-	}
-	return 96
+	return winui.WindowDPI(hwnd)
 }
 
 func dp(dpi, px int32) int32 {
-	return (px*dpi + 48) / 96
+	return winui.ScaleInt(dpi, px)
 }
 
 func dpF(dpi int32, px float64) float64 {
-	return px * float64(dpi) / 96.0
+	return winui.ScaleFloat(dpi, px)
 }
 
 type drawItem struct {
@@ -355,15 +347,6 @@ type bitmapInfoHeader struct {
 	clrImportant  uint32
 }
 
-type logFontW struct {
-	height, width, escapement, orientation, weight int32
-	italic, underline, strikeOut, charSet          byte
-	outPrecision, clipPrecision, quality, pitchFam byte
-	face                                           [32]uint16
-}
-
-type gdiSize struct{ cx, cy int32 }
-
 type fontKey struct {
 	dpi    int32
 	script scriptKind
@@ -382,12 +365,7 @@ type fontSet struct {
 
 var (
 	fontProbeOnce sync.Once
-	fontProbeHit  bool
-	fontEnumProc  = syscall.NewCallback(func(lpelfe, lpntme, fontType, lparam uintptr) uintptr {
-		fontProbeHit = true
-		return 0
-	})
-	scriptFaces = map[scriptKind]string{
+	scriptFaces   = map[scriptKind]string{
 		scriptLatn: "Segoe UI",
 		scriptHans: "Microsoft YaHei UI",
 		scriptHant: "Microsoft JhengHei UI",
@@ -407,20 +385,9 @@ func probeFontFamilies() {
 			return
 		}
 		defer releaseDC.Call(0, dc)
-		has := func(name string) bool {
-			var lf logFontW
-			lf.charSet = 1 // DEFAULT_CHARSET
-			setFace(&lf, name)
-			fontProbeHit = false
-			enumFontFamiliesExW.Call(dc, uintptr(unsafe.Pointer(&lf)), fontEnumProc, 0, 0)
-			return fontProbeHit
-		}
 		pick := func(sk scriptKind, candidates []string) {
-			for _, f := range candidates {
-				if has(f) {
-					scriptFaces[sk] = f
-					return
-				}
+			if chosen := winui.PickFontFamily(dc, candidates, ""); chosen != "" {
+				scriptFaces[sk] = chosen
 			}
 		}
 		pick(scriptLatn, []string{"Segoe UI Variable Text", "Segoe UI"})
@@ -440,24 +407,14 @@ func probeFontFamilies() {
 		pick(scriptKore, []string{
 			"Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", "Segoe UI",
 		})
-		for _, f := range []string{"Cascadia Mono", "JetBrains Mono", "Consolas"} {
-			if has(f) {
-				monoFace = f
-				break
-			}
+		if chosen := winui.PickFontFamily(dc, []string{"Cascadia Mono", "JetBrains Mono", "Consolas"}, ""); chosen != "" {
+			monoFace = chosen
 		}
 	})
 }
 
 func makeFont(face string, px float64, dpi, weight int32) uintptr {
-	var lf logFontW
-	lf.height = -max(1, int32(math.Round(px*float64(dpi)/96.0)))
-	lf.weight = weight
-	lf.charSet = 1 // DEFAULT_CHARSET
-	lf.quality = 5 // CLEARTYPE_QUALITY
-	setFace(&lf, face)
-	h, _, _ := createFontIndirectW.Call(uintptr(unsafe.Pointer(&lf)))
-	return h
+	return winui.CreateFont(face, px, dpi, weight, winui.FontQualityClearType)
 }
 
 func isGDIWeightJumpFont(face string) bool {
@@ -592,134 +549,17 @@ func controlText(ctrl uintptr) string {
 }
 
 func measureLineWidth(dc, font uintptr, text string) int32 {
-	if text == "" {
-		return 0
-	}
-	old, _, _ := selectGDI.Call(dc, font)
-	defer selectGDI.Call(dc, old)
-	u16 := utf16.Encode([]rune(text))
-	if len(u16) == 0 {
-		return 0
-	}
-	var sz gdiSize
-	var fit int32
-	getTextExtentExPointW.Call(
-		dc,
-		uintptr(unsafe.Pointer(&u16[0])),
-		uintptr(len(u16)),
-		0x7fffffff,
-		uintptr(unsafe.Pointer(&fit)),
-		0,
-		uintptr(unsafe.Pointer(&sz)),
-	)
-	return sz.cx
-}
-
-func isASCIIWord(u uint16) bool {
-	return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u == '\'' || u == '’'
-}
-
-func isClosingPunct(u uint16) bool {
-	switch u {
-	case '.', ',', ';', ':', '?', '!', ')', ']', '}',
-		'。', '，', '、', '；', '：', '？', '！', '）', '」', '』', '》', '”', '…',
-		// Japanese kinsoku shori (行頭禁則文字: prolonged sound mark, nakaguro, iteration & small kana)
-		'ー', '・', '々', 'ゝ', 'ゞ', 'ヽ', 'ヾ',
-		'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
-		'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ':
-		return true
-	}
-	return false
-}
-
-func isOpeningPunct(u uint16) bool {
-	switch u {
-	case '(', '[', '{', '（', '「', '『', '《', '“':
-		return true
-	}
-	return false
+	return winui.MeasureTextWidth(dc, font, text)
 }
 
 // wrapLines splits text into visual lines fitting within maxW pixels using GDI
 // font metrics, respecting Latin word boundaries and CJK punctuation rules.
 func wrapLines(dc, font uintptr, text string, maxW int32, maxLines int) []string {
-	if text == "" || maxW <= 0 {
-		return nil
-	}
-	old, _, _ := selectGDI.Call(dc, font)
-	defer selectGDI.Call(dc, old)
-
-	var out []string
-	for _, para := range strings.Split(text, "\n") {
-		u16 := utf16.Encode([]rune(strings.TrimSpace(para)))
-		if len(u16) == 0 {
-			continue
-		}
-		for len(u16) > 0 {
-			var fit int32
-			var sz gdiSize
-			getTextExtentExPointW.Call(
-				dc,
-				uintptr(unsafe.Pointer(&u16[0])),
-				uintptr(len(u16)),
-				uintptr(maxW),
-				uintptr(unsafe.Pointer(&fit)),
-				0,
-				uintptr(unsafe.Pointer(&sz)),
-			)
-			if int(fit) >= len(u16) {
-				out = append(out, string(utf16.Decode(u16)))
-				break
-			}
-			cut := int(fit)
-			if cut <= 0 {
-				cut = 1
-			}
-			// Never split a UTF-16 surrogate pair.
-			if cut < len(u16) && u16[cut-1] >= 0xD800 && u16[cut-1] <= 0xDBFF {
-				if cut > 1 {
-					cut--
-				} else {
-					cut++
-				}
-			}
-			if cut < len(u16) && u16[cut] != ' ' {
-				// Avoid breaking inside an ASCII/Latin word, or splitting an ASCII token when
-				// pulling closing punctuation onto the next line (e.g. "1129」。").
-				if (isASCIIWord(u16[cut-1]) && isASCIIWord(u16[cut])) ||
-					(isClosingPunct(u16[cut]) && isASCIIWord(u16[cut-1])) {
-					for i := cut - 1; i > 0; i-- {
-						c := u16[i]
-						if c == ' ' {
-							cut = i
-							break
-						}
-						if c == '/' || c == '\\' || c == '-' || c == '·' || c == '›' || c > 0x7f {
-							cut = i + 1
-							break
-						}
-					}
-				} else if cut > 1 && isClosingPunct(u16[cut]) && !isOpeningPunct(u16[cut-1]) {
-					// Avoid orphan closing punctuation at the start of the next line.
-					cut--
-				} else if cut > 1 && isOpeningPunct(u16[cut-1]) {
-					// Avoid dangling opening punctuation at the end of the current line.
-					cut--
-				}
-			}
-			line := strings.TrimRight(string(utf16.Decode(u16[:cut])), " ")
-			out = append(out, line)
-			u16 = u16[cut:]
-			for len(u16) > 0 && u16[0] == ' ' {
-				u16 = u16[1:]
-			}
-			if maxLines > 0 && len(out) >= maxLines && len(u16) > 0 {
-				out[len(out)-1] = strings.TrimRight(out[len(out)-1], " ") + "…"
-				return out
-			}
-		}
-	}
-	return out
+	return winui.WrapLines(dc, font, text, maxW, winui.WrapOptions{
+		MaxLines:               maxLines,
+		Ellipsis:               "…",
+		AvoidOpeningPunctAtEnd: true,
+	})
 }
 
 func moveControl(ctrl uintptr, x, y, w, h int32) {
@@ -1312,18 +1152,6 @@ func paintItem(it *drawItem) {
 	}
 }
 
-func setFace(lf *logFontW, name string) {
-	for i := range lf.face {
-		lf.face[i] = 0
-	}
-	for i, ch := range name {
-		if i >= len(lf.face)-1 {
-			break
-		}
-		lf.face[i] = uint16(ch)
-	}
-}
-
 // paintRoundedBox renders a mathematically anti-aliased rounded rectangle using
 // a signed distance field and blits it via SetDIBitsToDevice (no GDI handles,
 // no float-ABI syscalls, smooth corners and 1px hairline borders at any DPI).
@@ -1344,8 +1172,6 @@ func paintRoundedBox(dc uintptr, r rect, radius float64, bg, fill, border rgb, h
 	buf := make([]byte, w*h*4)
 	hw := float64(w) / 2
 	hh := float64(h) / 2
-	bx := hw - radius
-	by := hh - radius
 	borderW := 1.0
 	hiRow := 0
 	if hasBorder {
@@ -1358,7 +1184,7 @@ func paintRoundedBox(dc uintptr, r rect, radius float64, bg, fill, border rgb, h
 
 	for y := 0; y < h; y++ {
 		rowOff := y * w * 4
-		py := math.Abs(float64(y)+0.5-hh) - by
+		fy := float64(y) + 0.5
 		inFlatY := y >= marginY && y < h-marginY
 		for x := 0; x < w; x++ {
 			if inFlatY && x >= marginX && x < w-marginX {
@@ -1368,10 +1194,7 @@ func paintRoundedBox(dc uintptr, r rect, radius float64, bg, fill, border rgb, h
 				buf[i+2] = fill.r
 				continue
 			}
-			px := math.Abs(float64(x)+0.5-hw) - bx
-			qx := math.Max(px, 0)
-			qy := math.Max(py, 0)
-			d := math.Hypot(qx, qy) + math.Min(math.Max(px, py), 0) - radius
+			d := winui.RoundedBoxSDF(float64(x)+0.5, fy, hw, hh, hw, hh, radius)
 			outerCov := clamp01(0.5 - d)
 
 			col := bg
@@ -1417,11 +1240,5 @@ func paintRoundedBox(dc uintptr, r rect, radius float64, bg, fill, border rgb, h
 }
 
 func clamp01(v float64) float64 {
-	if v <= 0 {
-		return 0
-	}
-	if v >= 1 {
-		return 1
-	}
-	return v
+	return winui.Clamp01(v)
 }

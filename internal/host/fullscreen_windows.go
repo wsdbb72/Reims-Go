@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -69,22 +70,52 @@ func enumDisplayWindow(hwnd, _ uintptr) uintptr {
 	return 1
 }
 
-func isProcessDisplayWindow(hwnd uintptr, pid uint32) bool {
+// DisplayWindowFilter customizes candidate window matching for
+// FindProcessDisplayWindow.
+type DisplayWindowFilter struct {
+	MinWidth               int32
+	MinHeight              int32
+	AllowMinimizedRestored bool
+	ExcludeClassPrefixes   []string
+	PreferLargestArea      bool
+}
+
+var defaultDisplayWindowFilter = DisplayWindowFilter{
+	MinWidth:               480,
+	MinHeight:              300,
+	AllowMinimizedRestored: true,
+}
+
+func matchDisplayWindow(hwnd uintptr, pid uint32, filter DisplayWindowFilter) (int64, bool) {
 	if hwnd == 0 || windowPID(hwnd) != pid {
-		return false
+		return 0, false
 	}
 	if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
-		return false
+		return 0, false
 	}
 	if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
-		return false
+		return 0, false
 	}
-	var className [32]uint16
+	var className [64]uint16
 	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&className[0])), uintptr(len(className)))
-	if n == 0 || syscall.UTF16ToString(className[:n]) == "#32770" {
-		return false
+	if n == 0 {
+		return 0, false
 	}
-	return hasDisplayClientArea(hwnd)
+	cls := syscall.UTF16ToString(className[:n])
+	if cls == "#32770" {
+		return 0, false
+	}
+	for _, prefix := range filter.ExcludeClassPrefixes {
+		if prefix != "" && strings.HasPrefix(cls, prefix) {
+			return 0, false
+		}
+	}
+	return displayClientArea(hwnd, filter.MinWidth, filter.MinHeight, filter.AllowMinimizedRestored)
+}
+
+func isProcessDisplayWindow(hwnd uintptr, pid uint32) bool {
+	_, ok := matchDisplayWindow(hwnd, pid, defaultDisplayWindowFilter)
+	return ok
 }
 
 func IsForegroundDisplayWindow(hwnd uintptr, pid uint32) bool {
@@ -92,26 +123,32 @@ func IsForegroundDisplayWindow(hwnd uintptr, pid uint32) bool {
 	return fg == hwnd && isProcessDisplayWindow(hwnd, pid)
 }
 
-func hasDisplayClientArea(hwnd uintptr) bool {
+func displayClientArea(hwnd uintptr, minW, minH int32, allowMinimized bool) (int64, bool) {
 	var client WindowRect
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
 		ok, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
-		return ok != 0 && client.Right >= 480 && client.Bottom >= 300
+		if ok == 0 || client.Right < minW || client.Bottom < minH {
+			return 0, false
+		}
+		return int64(client.Right) * int64(client.Bottom), true
+	}
+	if !allowMinimized {
+		return 0, false
 	}
 
 	// A minimized window reports an icon-sized client area. Check the size
 	// of its restored client area without activating auxiliary windows.
 	placement, err := getWindowPlacement(hwnd)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	style, err := getWindowLong(hwnd, gwlStyle)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	exStyle, err := getWindowLong(hwnd, gwlExStyle)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	dpi, _, _ := procGetDpiForWindow.Call(hwnd)
 	var hasMenu uintptr
@@ -119,9 +156,15 @@ func hasDisplayClientArea(hwnd uintptr) bool {
 		hasMenu = 1
 	}
 	ok, _, _ := procAdjustWindowRectExForDPI.Call(uintptr(unsafe.Pointer(&client)), style, hasMenu, exStyle, dpi)
-	return ok != 0 &&
-		(placement.Normal.Right-placement.Normal.Left)-(client.Right-client.Left) >= 480 &&
-		(placement.Normal.Bottom-placement.Normal.Top)-(client.Bottom-client.Top) >= 300
+	if ok == 0 {
+		return 0, false
+	}
+	w := (placement.Normal.Right - placement.Normal.Left) - (client.Right - client.Left)
+	h := (placement.Normal.Bottom - placement.Normal.Top) - (client.Bottom - client.Top)
+	if w < minW || h < minH {
+		return 0, false
+	}
+	return int64(w) * int64(h), true
 }
 
 // ProcessDisplayWindow finds the VM's display window, preferring the foreground display.
@@ -133,6 +176,12 @@ func ProcessDisplayWindow(pid uint32) uintptr {
 // are pids (a launcher and the processes it started), preferring the
 // foreground display.
 func ProcessTreeDisplayWindow(pids []uint32) uintptr {
+	return FindProcessDisplayWindow(pids, defaultDisplayWindowFilter)
+}
+
+// FindProcessDisplayWindow locates a visible, unowned top-level window for any
+// PID in pids matching filter, preferring the foreground window when eligible.
+func FindProcessDisplayWindow(pids []uint32, filter DisplayWindowFilter) uintptr {
 	targets := make(map[uint32]bool, len(pids))
 	for _, pid := range pids {
 		if pid != 0 {
@@ -143,8 +192,12 @@ func ProcessTreeDisplayWindow(pids []uint32) uintptr {
 		return 0
 	}
 	fg, _, _ := procGetForegroundWindow.Call()
-	if fg != 0 && targets[windowPID(fg)] && isProcessDisplayWindow(fg, windowPID(fg)) {
-		return fg
+	if fg != 0 {
+		if fgPID := windowPID(fg); targets[fgPID] {
+			if _, ok := matchDisplayWindow(fg, fgPID, filter); ok {
+				return fg
+			}
+		}
 	}
 	fullscreenEnumMu.Lock()
 	displayWindowTargets = targets
@@ -153,12 +206,24 @@ func ProcessTreeDisplayWindow(pids []uint32) uintptr {
 	displayWindowMatches = nil
 	displayWindowTargets = nil
 	fullscreenEnumMu.Unlock()
+	var (
+		bestHWND uintptr
+		bestArea int64
+	)
 	for _, hwnd := range matches {
-		if isProcessDisplayWindow(hwnd, windowPID(hwnd)) {
+		area, ok := matchDisplayWindow(hwnd, windowPID(hwnd), filter)
+		if !ok {
+			continue
+		}
+		if !filter.PreferLargestArea {
 			return hwnd
 		}
+		if area > bestArea {
+			bestArea = area
+			bestHWND = hwnd
+		}
 	}
-	return 0
+	return bestHWND
 }
 
 func liveWindowPID(hwnd uintptr) uint32 {

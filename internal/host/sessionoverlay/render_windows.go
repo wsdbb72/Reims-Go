@@ -6,9 +6,8 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"syscall"
-	"unicode/utf16"
-	"unsafe"
+
+	"github.com/Nwflower/reims-go/pkg/winui"
 )
 
 type rgba struct {
@@ -72,29 +71,6 @@ func scriptForState(st State) scriptKind {
 	return detectCJKScript(st.StepText, st.Title, st.StatusLine, st.PauseLabel, st.ResumeLabel, st.StopLabel, st.CloseLabel, st.CollapseLabel)
 }
 
-type logFontW struct {
-	height, width, escapement, orientation, weight int32
-	italic, underline, strikeOut, charSet          byte
-	outPrecision, clipPrecision, quality, pitchFam byte
-	face                                           [32]uint16
-}
-
-type bitmapInfoHeader struct {
-	size          uint32
-	width         int32
-	height        int32
-	planes        uint16
-	bitCount      uint16
-	compression   uint32
-	sizeImage     uint32
-	xPelsPerMeter int32
-	yPelsPerMeter int32
-	clrUsed       uint32
-	clrImportant  uint32
-}
-
-type gdiSize struct{ cx, cy int32 }
-
 type fontKey struct {
 	dpi    int32
 	script scriptKind
@@ -111,12 +87,7 @@ type islandFontSet struct {
 
 var (
 	fontProbeOnce sync.Once
-	fontProbeHit  bool
-	fontEnumProc  = syscall.NewCallback(func(lpelfe, lpntme, fontType, lparam uintptr) uintptr {
-		fontProbeHit = true
-		return 0
-	})
-	scriptFaces = map[scriptKind]string{
+	scriptFaces   = map[scriptKind]string{
 		scriptLatn: "Segoe UI",
 		scriptHans: "Microsoft YaHei UI",
 		scriptHant: "Microsoft JhengHei UI",
@@ -127,18 +98,6 @@ var (
 	fontCache   = map[fontKey]islandFontSet{}
 )
 
-func setFace(lf *logFontW, name string) {
-	for i := range lf.face {
-		lf.face[i] = 0
-	}
-	for i, ch := range name {
-		if i >= len(lf.face)-1 {
-			break
-		}
-		lf.face[i] = uint16(ch)
-	}
-}
-
 func probeFontFamilies() {
 	fontProbeOnce.Do(func() {
 		dc, _, _ := procGetDC.Call(0)
@@ -146,20 +105,9 @@ func probeFontFamilies() {
 			return
 		}
 		defer procReleaseDC.Call(0, dc)
-		has := func(name string) bool {
-			var lf logFontW
-			lf.charSet = 1 // DEFAULT_CHARSET
-			setFace(&lf, name)
-			fontProbeHit = false
-			_, _, _ = procEnumFontFamiliesExW.Call(dc, uintptr(unsafe.Pointer(&lf)), fontEnumProc, 0, 0)
-			return fontProbeHit
-		}
 		pick := func(sk scriptKind, candidates []string) {
-			for _, f := range candidates {
-				if has(f) {
-					scriptFaces[sk] = f
-					return
-				}
+			if chosen := winui.PickFontFamily(dc, candidates, ""); chosen != "" {
+				scriptFaces[sk] = chosen
 			}
 		}
 		pick(scriptLatn, []string{"Segoe UI Variable Text", "Segoe UI"})
@@ -192,16 +140,7 @@ func isWeightJumpCJK(face string) bool {
 }
 
 func makeAAFont(face string, px float64, dpi, weight int32) uintptr {
-	var lf logFontW
-	lf.height = -max(int32(1), int32(math.Round(px*float64(dpi)/96.0)))
-	lf.weight = weight
-	lf.charSet = 1 // DEFAULT_CHARSET
-	// ANTIALIASED_QUALITY (4) produces clean grayscale glyph coverage suitable
-	// for accurate premultiplied-alpha compositing onto layered windows.
-	lf.quality = 4
-	setFace(&lf, face)
-	h, _, _ := procCreateFontIndirectW.Call(uintptr(unsafe.Pointer(&lf)))
-	return h
+	return winui.CreateFont(face, px, dpi, weight, winui.FontQualityAntialiased)
 }
 
 func getIslandFonts(dpi int32, script scriptKind) islandFontSet {
@@ -237,68 +176,33 @@ func getIslandFonts(dpi int32, script scriptKind) islandFontSet {
 	return fs
 }
 
-// dibSurface holds a reusable top-down 32-bit BGRA GDI DIB section for either
-// the final premultiplied-alpha layered canvas or the grayscale text scratchpad.
+// dibSurface wraps pkg/winui.DIBSurface with direct field mirrors used by
+// island compositing and Direct2D DC binding.
 type dibSurface struct {
+	surf winui.DIBSurface
 	hdc  uintptr
-	hbmp uintptr
-	old  uintptr
 	bits []byte
 	w, h int32
 }
 
 func (s *dibSurface) ensure(screenDC uintptr, w, h int32) bool {
-	if w <= 0 || h <= 0 {
+	if !s.surf.Ensure(screenDC, w, h) {
 		return false
 	}
-	if s.hdc != 0 && s.w == w && s.h == h && len(s.bits) == int(w)*int(h)*4 {
-		return true
-	}
-	s.release()
-	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
-	if memDC == 0 {
-		return false
-	}
-	bmi := bitmapInfoHeader{
-		size:     uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		width:    w,
-		height:   -h, // top-down DIB
-		planes:   1,
-		bitCount: 32,
-	}
-	var ptr unsafe.Pointer
-	hbmp, _, _ := procCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&bmi)), 0, uintptr(unsafe.Pointer(&ptr)), 0, 0)
-	if hbmp == 0 || ptr == nil {
-		_, _, _ = procDeleteDC.Call(memDC)
-		return false
-	}
-	old, _, _ := procSelectObject.Call(memDC, hbmp)
-	s.hdc = memDC
-	s.hbmp = hbmp
-	s.old = old
-	s.w = w
-	s.h = h
-	s.bits = unsafe.Slice((*byte)(ptr), int(w)*int(h)*4)
+	s.hdc = s.surf.HDC()
+	s.bits = s.surf.Bits()
+	s.w = s.surf.Width()
+	s.h = s.surf.Height()
 	return true
 }
 
 func (s *dibSurface) clear() {
-	clear(s.bits)
+	s.surf.Clear()
 }
 
 func (s *dibSurface) release() {
-	if s.hdc != 0 {
-		if s.old != 0 {
-			_, _, _ = procSelectObject.Call(s.hdc, s.old)
-		}
-		if s.hbmp != 0 {
-			_, _, _ = procDeleteObject.Call(s.hbmp)
-		}
-		_, _, _ = procDeleteDC.Call(s.hdc)
-	}
+	s.surf.Release()
 	s.hdc = 0
-	s.hbmp = 0
-	s.old = 0
 	s.bits = nil
 	s.w = 0
 	s.h = 0
@@ -306,70 +210,19 @@ func (s *dibSurface) release() {
 
 // blendPixel composites straight (r,g,b,a) over premultiplied BGRA at (x, y).
 func (s *dibSurface) blendPixel(x, y int, c rgba, a float64) {
-	if x < 0 || y < 0 || x >= int(s.w) || y >= int(s.h) || a <= 0.001 {
-		return
-	}
-	if a > 1 {
-		a = 1
-	}
-	i := (y*int(s.w) + x) * 4
-	inv := 1.0 - a
-	sb := float64(c.b) * a
-	sg := float64(c.g) * a
-	sr := float64(c.r) * a
-	sa := 255.0 * a
-
-	db := float64(s.bits[i])
-	dg := float64(s.bits[i+1])
-	dr := float64(s.bits[i+2])
-	da := float64(s.bits[i+3])
-
-	aOut := clampByte(sa + da*inv)
-	bOut := clampByte(sb + db*inv)
-	gOut := clampByte(sg + dg*inv)
-	rOut := clampByte(sr + dr*inv)
-	if bOut > aOut {
-		bOut = aOut
-	}
-	if gOut > aOut {
-		gOut = aOut
-	}
-	if rOut > aOut {
-		rOut = aOut
-	}
-	s.bits[i] = bOut
-	s.bits[i+1] = gOut
-	s.bits[i+2] = rOut
-	s.bits[i+3] = aOut
+	s.surf.BlendPixel(x, y, winui.Color{R: c.r, G: c.g, B: c.b}, a)
 }
 
 func clampByte(v float64) uint8 {
-	if v <= 0 {
-		return 0
-	}
-	if v >= 255 {
-		return 255
-	}
-	return uint8(v + 0.5)
+	return winui.ClampByte(v)
 }
 
 func roundedBoxSDF(px, py, cx, cy, hw, hh, r float64) float64 {
-	dx := math.Abs(px-cx) - (hw - r)
-	dy := math.Abs(py-cy) - (hh - r)
-	qx := math.Max(dx, 0)
-	qy := math.Max(dy, 0)
-	return math.Hypot(qx, qy) + math.Min(math.Max(dx, dy), 0) - r
+	return winui.RoundedBoxSDF(px, py, cx, cy, hw, hh, r)
 }
 
 func segmentSDF(px, py, ax, ay, bx, by float64) float64 {
-	pax, pay := px-ax, py-ay
-	bax, bay := bx-ax, by-ay
-	denom := bax*bax + bay*bay
-	h := 0.0
-	if denom > 1e-6 {
-		h = clamp01((pax*bax + pay*bay) / denom)
-	}
-	return math.Hypot(pax-bax*h, pay-bay*h)
+	return winui.SegmentSDF(px, py, ax, ay, bx, by)
 }
 
 // paintIslandShell renders a crisp, fully opaque light macOS Tahoe floating
@@ -853,111 +706,15 @@ func (s *dibSurface) paintFoldIcon(cx, cy float64, dpi int32, col rgba, alpha fl
 }
 
 func measureLineWidthDC(dc, font uintptr, text string) int32 {
-	if text == "" || dc == 0 || font == 0 {
-		return 0
-	}
-	old, _, _ := procSelectObject.Call(dc, font)
-	defer procSelectObject.Call(dc, old)
-	u16 := utf16.Encode([]rune(text))
-	if len(u16) == 0 {
-		return 0
-	}
-	var sz gdiSize
-	var fit int32
-	_, _, _ = procGetTextExtentExPointW.Call(
-		dc,
-		uintptr(unsafe.Pointer(&u16[0])),
-		uintptr(len(u16)),
-		0x7fffffff,
-		uintptr(unsafe.Pointer(&fit)),
-		0,
-		uintptr(unsafe.Pointer(&sz)),
-	)
-	return sz.cx
-}
-
-func isASCIIWordU16(u uint16) bool {
-	return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u == '\''
-}
-
-func isClosingPunctU16(u uint16) bool {
-	switch u {
-	case '.', ',', ';', ':', '?', '!', ')', ']', '}',
-		'。', '，', '、', '；', '：', '？', '！', '）', '」', '』', '》', '”', '…':
-		return true
-	}
-	return false
+	return winui.MeasureTextWidth(dc, font, text)
 }
 
 func wrapStatusLines(dc, font uintptr, text string, maxW int32, maxLines int) []string {
 	text = strings.TrimSpace(text)
-	if text == "" || maxW <= 0 || dc == 0 || font == 0 {
-		return nil
-	}
-	old, _, _ := procSelectObject.Call(dc, font)
-	defer procSelectObject.Call(dc, old)
-
-	var out []string
-	for _, para := range strings.Split(text, "\n") {
-		u16 := utf16.Encode([]rune(strings.TrimSpace(para)))
-		if len(u16) == 0 {
-			continue
-		}
-		for len(u16) > 0 {
-			var fit int32
-			var sz gdiSize
-			_, _, _ = procGetTextExtentExPointW.Call(
-				dc,
-				uintptr(unsafe.Pointer(&u16[0])),
-				uintptr(len(u16)),
-				uintptr(maxW),
-				uintptr(unsafe.Pointer(&fit)),
-				0,
-				uintptr(unsafe.Pointer(&sz)),
-			)
-			if int(fit) >= len(u16) {
-				out = append(out, string(utf16.Decode(u16)))
-				break
-			}
-			cut := max(1, int(fit))
-			if cut < len(u16) && u16[cut-1] >= 0xD800 && u16[cut-1] <= 0xDBFF {
-				if cut > 1 {
-					cut--
-				} else {
-					cut++
-				}
-			}
-			if cut < len(u16) && u16[cut] != ' ' {
-				if (isASCIIWordU16(u16[cut-1]) && isASCIIWordU16(u16[cut])) ||
-					(isClosingPunctU16(u16[cut]) && isASCIIWordU16(u16[cut-1])) {
-					for i := cut - 1; i > 0; i-- {
-						c := u16[i]
-						if c == ' ' {
-							cut = i
-							break
-						}
-						if c == '/' || c == '\\' || c == '-' || c == '·' || c > 0x7f {
-							cut = i + 1
-							break
-						}
-					}
-				} else if cut > 1 && isClosingPunctU16(u16[cut]) {
-					cut--
-				}
-			}
-			if maxLines > 0 && len(out)+1 >= maxLines {
-				// Last allowed line: keep full remainder so DrawTextW with DT_END_ELLIPSIS truncates accurately.
-				out = append(out, string(utf16.Decode(u16)))
-				return out
-			}
-			out = append(out, strings.TrimRight(string(utf16.Decode(u16[:cut])), " "))
-			u16 = u16[cut:]
-			for len(u16) > 0 && u16[0] == ' ' {
-				u16 = u16[1:]
-			}
-		}
-	}
-	return out
+	return winui.WrapLines(dc, font, text, maxW, winui.WrapOptions{
+		MaxLines:                maxLines,
+		KeepRemainderOnLastLine: true,
+	})
 }
 
 // drawAlphaText renders anti-aliased text via the grayscale scratch DIB and
