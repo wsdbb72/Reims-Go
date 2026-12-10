@@ -5,7 +5,9 @@ import (
 	"go/ast"
 	"go/build/constraint"
 	"go/token"
+	"maps"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -79,20 +81,163 @@ func exprIsExecCommandCall(expr ast.Expr, execAlias string) bool {
 	return ok && id.Name == execAlias && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext")
 }
 
-// exprGuaranteedCreateNoWindow reports whether expr unconditionally sets
-// CREATE_NO_WINDOW (either directly or via bitwise OR `|`, never via `&^`,
-// `&`, `^`, etc. that could clear the bit).
-func exprGuaranteedCreateNoWindow(expr ast.Expr) bool {
+const winCreateNoWindowBit uint64 = 0x08000000
+
+type uintConstEntry struct {
+	expr     ast.Expr
+	winAlias string
+}
+
+func evalUintConstExpr(expr ast.Expr, winAlias string, rawEntries map[string]uintConstEntry, resolved map[string]uint64, failed map[string]bool, visiting map[string]bool) (uint64, bool) {
 	switch e := expr.(type) {
 	case *ast.ParenExpr:
-		return exprGuaranteedCreateNoWindow(e.X)
+		return evalUintConstExpr(e.X, winAlias, rawEntries, resolved, failed, visiting)
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(e.Value, 0, 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
 	case *ast.SelectorExpr:
-		return e.Sel.Name == "CREATE_NO_WINDOW"
+		if id, ok := e.X.(*ast.Ident); ok && winAlias != "" && id.Name == winAlias && e.Sel.Name == "CREATE_NO_WINDOW" {
+			return winCreateNoWindowBit, true
+		}
+		return 0, false
 	case *ast.Ident:
-		return e.Name == "CREATE_NO_WINDOW"
+		if v, ok := resolved[e.Name]; ok {
+			return v, true
+		}
+		if failed[e.Name] || visiting[e.Name] {
+			return 0, false
+		}
+		sub, ok := rawEntries[e.Name]
+		if !ok {
+			return 0, false
+		}
+		visiting[e.Name] = true
+		v, ok := evalUintConstExpr(sub.expr, sub.winAlias, rawEntries, resolved, failed, visiting)
+		delete(visiting, e.Name)
+		if ok {
+			resolved[e.Name] = v
+		} else {
+			failed[e.Name] = true
+		}
+		return v, ok
+	case *ast.BinaryExpr:
+		if e.Op != token.OR {
+			return 0, false
+		}
+		l, ok1 := evalUintConstExpr(e.X, winAlias, rawEntries, resolved, failed, visiting)
+		r, ok2 := evalUintConstExpr(e.Y, winAlias, rawEntries, resolved, failed, visiting)
+		if ok1 && ok2 {
+			return l | r, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func collectPackageUintConsts(all []source) map[string]map[string]uint64 {
+	rawByPkg := map[string]map[string]uintConstEntry{}
+	for _, s := range all {
+		if s.isTest() || isGeneratedGoSource(s) || strings.HasPrefix(s.rel, "scripts/") {
+			continue
+		}
+		dir := s.dir()
+		winAlias := findImportAlias(s.file, "golang.org/x/sys/windows")
+		for _, decl := range s.file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			var prevValues []ast.Expr
+			for _, sp := range gd.Specs {
+				vs, ok := sp.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				vals := vs.Values
+				if len(vals) > 0 {
+					prevValues = vals
+				} else {
+					vals = prevValues
+				}
+				for i, name := range vs.Names {
+					if i >= len(vals) {
+						continue
+					}
+					if rawByPkg[dir] == nil {
+						rawByPkg[dir] = map[string]uintConstEntry{}
+					}
+					rawByPkg[dir][name.Name] = uintConstEntry{expr: vals[i], winAlias: winAlias}
+				}
+			}
+		}
+	}
+	out := map[string]map[string]uint64{}
+	for dir, entries := range rawByPkg {
+		resolved := map[string]uint64{}
+		failed := map[string]bool{}
+		for name, entry := range entries {
+			if _, ok := resolved[name]; ok || failed[name] {
+				continue
+			}
+			visiting := map[string]bool{name: true}
+			if v, ok := evalUintConstExpr(entry.expr, entry.winAlias, entries, resolved, failed, visiting); ok {
+				resolved[name] = v
+			} else {
+				failed[name] = true
+			}
+		}
+		out[dir] = resolved
+	}
+	return out
+}
+
+func findImportAlias(f *ast.File, targetPath string) string {
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) != targetPath {
+			continue
+		}
+		if imp.Name != nil {
+			if imp.Name.Name == "_" || imp.Name.Name == "." {
+				return ""
+			}
+			return imp.Name.Name
+		}
+		parts := strings.Split(targetPath, "/")
+		return parts[len(parts)-1]
+	}
+	return ""
+}
+
+// exprGuaranteedCreateNoWindow reports whether expr unconditionally sets bit
+// 0x08000000 (CREATE_NO_WINDOW) via golang.org/x/sys/windows.CREATE_NO_WINDOW,
+// a verified constant with bit 0x08000000 set, or bitwise OR `|` (never `&^`,
+// `&`, `^`, etc. that could clear the bit).
+func exprGuaranteedCreateNoWindow(expr ast.Expr, winAlias string, pkgConsts map[string]uint64) bool {
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return exprGuaranteedCreateNoWindow(e.X, winAlias, pkgConsts)
+	case *ast.BasicLit:
+		if e.Kind != token.INT {
+			return false
+		}
+		v, err := strconv.ParseUint(e.Value, 0, 64)
+		return err == nil && (v&winCreateNoWindowBit) != 0
+	case *ast.SelectorExpr:
+		id, ok := e.X.(*ast.Ident)
+		return ok && winAlias != "" && id.Name == winAlias && e.Sel.Name == "CREATE_NO_WINDOW"
+	case *ast.Ident:
+		v, ok := pkgConsts[e.Name]
+		return ok && (v&winCreateNoWindowBit) != 0
 	case *ast.BinaryExpr:
 		if e.Op == token.OR {
-			return exprGuaranteedCreateNoWindow(e.X) || exprGuaranteedCreateNoWindow(e.Y)
+			return exprGuaranteedCreateNoWindow(e.X, winAlias, pkgConsts) || exprGuaranteedCreateNoWindow(e.Y, winAlias, pkgConsts)
 		}
 		return false
 	default:
@@ -100,7 +245,7 @@ func exprGuaranteedCreateNoWindow(expr ast.Expr) bool {
 	}
 }
 
-func sysProcAttrHidesConsole(expr ast.Expr) bool {
+func sysProcAttrHidesConsole(expr ast.Expr, winAlias string, pkgConsts map[string]uint64) bool {
 	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
 		expr = unary.X
 	}
@@ -123,7 +268,7 @@ func sysProcAttrHidesConsole(expr ast.Expr) bool {
 				return true
 			}
 		case "CreationFlags":
-			if exprGuaranteedCreateNoWindow(kv.Value) {
+			if exprGuaranteedCreateNoWindow(kv.Value, winAlias, pkgConsts) {
 				return true
 			}
 		}
@@ -138,15 +283,33 @@ type cmdBinding struct {
 	callIdx int
 }
 
+func snapshotHidden(active map[string]*cmdBinding) map[*cmdBinding]bool {
+	snap := make(map[*cmdBinding]bool, len(active))
+	for _, b := range active {
+		if b != nil {
+			snap[b] = b.hidden
+		}
+	}
+	return snap
+}
+
+func restoreHidden(snap map[*cmdBinding]bool) {
+	for b, wasHidden := range snap {
+		b.hidden = wasHidden
+	}
+}
+
 // TestWindowsBackgroundExecHidesConsole verifies EVERY exec.Command /
 // exec.CommandContext callsite in Windows-compiled production code (including
 // closures, package initializers, and release-tag files) hides its own console
-// window via sequential per-binding tracking of HideConsole or explicit
-// HideWindow/CREATE_NO_WINDOW SysProcAttr, unless that exact callsite is
-// individually allowlisted.
+// window via path-sensitive sequential per-binding tracking of HideConsole or
+// verified HideWindow/CREATE_NO_WINDOW SysProcAttr, unless that exact callsite
+// is individually allowlisted.
 func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
+	all := sources(t)
+	pkgUintConsts := collectPackageUintConsts(all)
 	seenAllow := map[string]bool{}
-	for _, s := range sources(t) {
+	for _, s := range all {
 		if s.isTest() || isGeneratedGoSource(s) || strings.HasPrefix(s.rel, "scripts/") {
 			continue
 		}
@@ -157,6 +320,8 @@ func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
 		if execAlias == "" {
 			continue
 		}
+		winAlias := findImportAlias(s.file, "golang.org/x/sys/windows")
+		uintConsts := pkgUintConsts[s.dir()]
 
 		checkOwner := func(ownerName string, root ast.Node) {
 			callSeq := 0
@@ -250,7 +415,7 @@ func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
 							if i < len(st.Lhs) {
 								if sel, ok := st.Lhs[i].(*ast.SelectorExpr); ok && sel.Sel.Name == "SysProcAttr" {
 									if id, ok := sel.X.(*ast.Ident); ok {
-										if b := active[id.Name]; b != nil && sysProcAttrHidesConsole(rhs) {
+										if b := active[id.Name]; b != nil && sysProcAttrHidesConsole(rhs, winAlias, uintConsts) {
 											b.hidden = true
 										}
 									}
@@ -262,42 +427,126 @@ func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
 						markHiddenInExpr(st.X, active)
 						walkExpr(st.X, active)
 					case *ast.IfStmt:
+						ifScope := maps.Clone(active)
 						if st.Init != nil {
-							walkStmts([]ast.Stmt{st.Init}, active)
+							walkStmts([]ast.Stmt{st.Init}, ifScope)
 						}
-						walkExpr(st.Cond, active)
-						walkStmts(st.Body.List, active)
+						walkExpr(st.Cond, ifScope)
+						before := snapshotHidden(ifScope)
+						walkStmts(st.Body.List, maps.Clone(ifScope))
+						thenHidden := snapshotHidden(ifScope)
+						restoreHidden(before)
+						var elseHidden map[*cmdBinding]bool
 						if st.Else != nil {
-							walkStmts([]ast.Stmt{st.Else}, active)
+							walkStmts([]ast.Stmt{st.Else}, maps.Clone(ifScope))
+							elseHidden = snapshotHidden(ifScope)
+							restoreHidden(before)
+						}
+						for b, wasHidden := range before {
+							b.hidden = wasHidden || (elseHidden != nil && thenHidden[b] && elseHidden[b])
 						}
 					case *ast.BlockStmt:
-						walkStmts(st.List, active)
+						walkStmts(st.List, maps.Clone(active))
 					case *ast.ForStmt:
+						forScope := maps.Clone(active)
 						if st.Init != nil {
-							walkStmts([]ast.Stmt{st.Init}, active)
+							walkStmts([]ast.Stmt{st.Init}, forScope)
 						}
-						walkExpr(st.Cond, active)
-						walkStmts(st.Body.List, active)
+						walkExpr(st.Cond, forScope)
+						before := snapshotHidden(forScope)
+						walkStmts(st.Body.List, maps.Clone(forScope))
+						if st.Post != nil {
+							walkStmts([]ast.Stmt{st.Post}, maps.Clone(forScope))
+						}
+						restoreHidden(before)
 					case *ast.RangeStmt:
 						walkExpr(st.X, active)
-						walkStmts(st.Body.List, active)
+						before := snapshotHidden(active)
+						walkStmts(st.Body.List, maps.Clone(active))
+						restoreHidden(before)
 					case *ast.SwitchStmt:
+						swScope := maps.Clone(active)
 						if st.Init != nil {
-							walkStmts([]ast.Stmt{st.Init}, active)
+							walkStmts([]ast.Stmt{st.Init}, swScope)
 						}
-						walkExpr(st.Tag, active)
-						walkStmts(st.Body.List, active)
+						walkExpr(st.Tag, swScope)
+						before := snapshotHidden(swScope)
+						hasDefault := false
+						allHid := make(map[*cmdBinding]bool, len(before))
+						for b := range before {
+							allHid[b] = true
+						}
+						for _, clause := range st.Body.List {
+							cc, ok := clause.(*ast.CaseClause)
+							if !ok {
+								continue
+							}
+							if cc.List == nil {
+								hasDefault = true
+							}
+							restoreHidden(before)
+							walkStmts(cc.Body, maps.Clone(swScope))
+							for b := range before {
+								if !b.hidden {
+									allHid[b] = false
+								}
+							}
+						}
+						for b, wasHidden := range before {
+							b.hidden = wasHidden || (hasDefault && allHid[b])
+						}
 					case *ast.TypeSwitchStmt:
+						swScope := maps.Clone(active)
 						if st.Init != nil {
-							walkStmts([]ast.Stmt{st.Init}, active)
+							walkStmts([]ast.Stmt{st.Init}, swScope)
 						}
-						walkStmts(st.Body.List, active)
-					case *ast.CaseClause:
-						walkStmts(st.Body, active)
+						before := snapshotHidden(swScope)
+						hasDefault := false
+						allHid := make(map[*cmdBinding]bool, len(before))
+						for b := range before {
+							allHid[b] = true
+						}
+						for _, clause := range st.Body.List {
+							cc, ok := clause.(*ast.CaseClause)
+							if !ok {
+								continue
+							}
+							if cc.List == nil {
+								hasDefault = true
+							}
+							restoreHidden(before)
+							walkStmts(cc.Body, maps.Clone(swScope))
+							for b := range before {
+								if !b.hidden {
+									allHid[b] = false
+								}
+							}
+						}
+						for b, wasHidden := range before {
+							b.hidden = wasHidden || (hasDefault && allHid[b])
+						}
 					case *ast.SelectStmt:
-						walkStmts(st.Body.List, active)
-					case *ast.CommClause:
-						walkStmts(st.Body, active)
+						before := snapshotHidden(active)
+						allHid := make(map[*cmdBinding]bool, len(before))
+						for b := range before {
+							allHid[b] = len(st.Body.List) > 0
+						}
+						for _, clause := range st.Body.List {
+							cc, ok := clause.(*ast.CommClause)
+							if !ok {
+								continue
+							}
+							restoreHidden(before)
+							walkStmts(cc.Body, maps.Clone(active))
+							for b := range before {
+								if !b.hidden {
+									allHid[b] = false
+								}
+							}
+						}
+						for b, wasHidden := range before {
+							b.hidden = wasHidden || allHid[b]
+						}
 					case *ast.DeferStmt:
 						markHiddenInExpr(st.Call, active)
 						walkExpr(st.Call, active)

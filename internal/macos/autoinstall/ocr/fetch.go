@@ -232,7 +232,10 @@ func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {
 
 	finalDest := filepath.Join(destDir, name)
 	var backupPath string
-	if _, err := os.Stat(finalDest); err == nil {
+	if st, err := os.Lstat(finalDest); err == nil {
+		if st.IsDir() {
+			return fmt.Errorf("cannot replace existing directory %s with OCR asset", finalDest)
+		}
 		bf, berr := os.CreateTemp(destDir, "."+name+".*.bak")
 		if berr != nil {
 			return berr
@@ -390,11 +393,15 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	}
 	backupIfExists := func(name string) error {
 		dst := filepath.Join(ocrDir, name)
-		if _, err := os.Stat(dst); err != nil {
+		st, err := os.Lstat(dst)
+		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
+		}
+		if st.IsDir() {
+			return fmt.Errorf("cannot replace existing directory %s with OCR asset", dst)
 		}
 		if err := os.Rename(dst, filepath.Join(backupDir, name)); err != nil {
 			return err

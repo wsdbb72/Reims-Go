@@ -89,10 +89,31 @@ func TestGPTAndFAT32RoundTrip(t *testing.T) {
 	}
 
 	// ClusterChain must reject invalid starting clusters and corrupt next-cluster entries.
-	for _, badStart := range []uint32{0, 1, fs.MaxCluster + 1, 0x0ffffff8} {
+	for _, badStart := range []uint32{0, 1, fs.MaxCluster + 1, 0x0ffffff0, 0x0ffffff7, 0x0ffffff8} {
 		if _, err := fs.ClusterChain(badStart, 4); err == nil {
 			t.Fatalf("ClusterChain(%#x) unexpectedly succeeded", badStart)
 		}
+	}
+	// Even if MaxCluster were corrupted past MaxFAT32DataCluster, reserved/bad/EOC starts must fail.
+	tampered := *fs
+	tampered.MaxCluster = 0x0fffffff
+	for _, badStart := range []uint32{0x0ffffff0, 0x0ffffff7, 0x0ffffff8} {
+		if _, err := tampered.ClusterChain(badStart, 4); err == nil {
+			t.Fatalf("tampered ClusterChain(%#x) unexpectedly succeeded", badStart)
+		}
+	}
+	// Point cluster 3 -> 4 -> 5 (valid chain of 3 clusters) and test traversal cap:
+	// with maxBytes=1, maxClusters=2, hitting the limit before EOC must fail cleanly.
+	binary.LittleEndian.PutUint32(disk[fatOff+3*4:], 4)
+	binary.LittleEndian.PutUint32(disk[fatOff+4*4:], 5)
+	binary.LittleEndian.PutUint32(disk[fatOff+5*4:], 0x0fffffff)
+	if _, err := fs.ClusterChain(3, 1); err == nil {
+		t.Fatal("ClusterChain should fail when chain exceeds maxBytes traversal limit")
+	}
+	// Point cluster 4 to invalid cluster 1 right at the 2-cluster limit and verify error.
+	binary.LittleEndian.PutUint32(disk[fatOff+4*4:], 1)
+	if _, err := fs.ClusterChain(3, 1); err == nil {
+		t.Fatal("ClusterChain should fail when tail cluster at traversal limit is invalid")
 	}
 	// Point cluster 3 to bad cluster 1 (not EOC, out of range) and verify error.
 	binary.LittleEndian.PutUint32(disk[fatOff+3*4:], 1)

@@ -12,7 +12,7 @@ import (
 
 const maxInlineScriptLines = 80
 
-func evalConstStringExpr(expr ast.Expr, consts map[string]string, visiting map[string]bool) (string, bool) {
+func evalConstStringExpr(expr ast.Expr, rawExprs map[string]ast.Expr, resolved map[string]string, failed map[string]bool, visiting map[string]bool) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind != token.STRING {
@@ -24,23 +24,37 @@ func evalConstStringExpr(expr ast.Expr, consts map[string]string, visiting map[s
 		}
 		return val, true
 	case *ast.Ident:
-		if consts == nil || visiting[e.Name] {
+		if v, ok := resolved[e.Name]; ok {
+			return v, true
+		}
+		if failed[e.Name] || visiting[e.Name] || rawExprs == nil {
 			return "", false
 		}
-		v, ok := consts[e.Name]
+		sub, ok := rawExprs[e.Name]
+		if !ok {
+			return "", false
+		}
+		visiting[e.Name] = true
+		v, ok := evalConstStringExpr(sub, rawExprs, resolved, failed, visiting)
+		delete(visiting, e.Name)
+		if ok {
+			resolved[e.Name] = v
+		} else {
+			failed[e.Name] = true
+		}
 		return v, ok
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
 			return "", false
 		}
-		left, ok1 := evalConstStringExpr(e.X, consts, visiting)
-		right, ok2 := evalConstStringExpr(e.Y, consts, visiting)
+		left, ok1 := evalConstStringExpr(e.X, rawExprs, resolved, failed, visiting)
+		right, ok2 := evalConstStringExpr(e.Y, rawExprs, resolved, failed, visiting)
 		if ok1 && ok2 {
 			return left + right, true
 		}
 		return "", false
 	case *ast.ParenExpr:
-		return evalConstStringExpr(e.X, consts, visiting)
+		return evalConstStringExpr(e.X, rawExprs, resolved, failed, visiting)
 	default:
 		return "", false
 	}
@@ -58,19 +72,26 @@ func collectPackageStringConsts(all []source) map[string]map[string]string {
 			if !ok || gd.Tok != token.CONST {
 				continue
 			}
+			var prevValues []ast.Expr
 			for _, sp := range gd.Specs {
 				vs, ok := sp.(*ast.ValueSpec)
 				if !ok {
 					continue
 				}
+				vals := vs.Values
+				if len(vals) > 0 {
+					prevValues = vals
+				} else {
+					vals = prevValues
+				}
 				for i, name := range vs.Names {
-					if i >= len(vs.Values) {
+					if i >= len(vals) {
 						continue
 					}
 					if rawExprs[dir] == nil {
 						rawExprs[dir] = map[string]ast.Expr{}
 					}
-					rawExprs[dir][name.Name] = vs.Values[i]
+					rawExprs[dir][name.Name] = vals[i]
 				}
 			}
 		}
@@ -78,20 +99,15 @@ func collectPackageStringConsts(all []source) map[string]map[string]string {
 	resolved := map[string]map[string]string{}
 	for dir, exprMap := range rawExprs {
 		vals := map[string]string{}
-		// Iteratively resolve constant references within the same package.
-		for pass := 0; pass < 8; pass++ {
-			progress := false
-			for name, ex := range exprMap {
-				if _, done := vals[name]; done {
-					continue
-				}
-				if v, ok := evalConstStringExpr(ex, vals, map[string]bool{name: true}); ok {
-					vals[name] = v
-					progress = true
-				}
+		failed := map[string]bool{}
+		for name, ex := range exprMap {
+			if _, done := vals[name]; done || failed[name] {
+				continue
 			}
-			if !progress {
-				break
+			if v, ok := evalConstStringExpr(ex, exprMap, vals, failed, map[string]bool{name: true}); ok {
+				vals[name] = v
+			} else {
+				failed[name] = true
 			}
 		}
 		resolved[dir] = vals
@@ -137,7 +153,7 @@ func looksLikeInlineScript(body string) bool {
 		score += 2
 	}
 	if hasSetFlag {
-		score++
+		score += 2
 	}
 	if hasPowerShell {
 		score += 2
@@ -174,7 +190,7 @@ func TestNoLargeInlineScripts(t *testing.T) {
 				if e.Op != token.ADD {
 					return true
 				}
-				if body, ok := evalConstStringExpr(e, consts, nil); ok {
+				if body, ok := evalConstStringExpr(e, nil, consts, nil, nil); ok {
 					ast.Inspect(e, func(sub ast.Node) bool {
 						if sub != nil {
 							visited[sub] = true

@@ -278,10 +278,18 @@ func TestExtractTarChainedAndForwardSymlinkEscapeRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if _, _, err := validateRelativeSymlink(root, "sub/link", "../../escape"); err == nil {
+	if _, _, err := validateRelativeSymlink(root, "sub/link", "../../escape", nil); err == nil {
 		t.Fatal("expected validateRelativeSymlink to reject root escape")
 	}
-	if _, _, err := validateRelativeSymlink(root, "sub/link", "CON .txt"); err == nil {
+	if _, _, err := validateRelativeSymlink(root, "sub/link", "CON .txt", nil); err == nil {
 		t.Fatal("expected validateRelativeSymlink to reject Windows reserved device name")
+	}
+	if _, _, err := validateRelativeSymlink(root, "sub/link", `a\b/../../escape`, nil); err == nil {
+		t.Fatal("expected validateRelativeSymlink to reject backslash in symlink target")
+	}
+	// Exceeding the per-resolve segment limit must fail fast.
+	longTarget := strings.Repeat("a/b/../", 160) + "leaf"
+	if _, _, err := validateRelativeSymlink(root, "sub/link", longTarget, nil); err == nil {
+		t.Fatal("expected validateRelativeSymlink to reject excessive segment traversal")
 	}
 }

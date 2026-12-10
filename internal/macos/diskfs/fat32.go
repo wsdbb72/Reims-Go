@@ -10,6 +10,9 @@ import (
 )
 
 const (
+	// MaxFAT32DataCluster is the highest valid FAT32 data cluster index
+	// (0x0ffffff0..0x0ffffff6 are reserved, 0x0ffffff7 is bad cluster, >=0x0ffffff8 is EOC).
+	MaxFAT32DataCluster = uint32(0x0fffffef)
 	// FATEOC is the minimum FAT32 end-of-cluster-chain sentinel.
 	FATEOC = uint32(0x0ffffff8)
 	// MaxDefaultReadBytes caps cluster-chain reads when maxBytes <= 0.
@@ -76,10 +79,21 @@ func OpenFAT32(d BlockReader, partOffset uint64) (*FAT32, error) {
 	if clusterCount == 0 {
 		return nil, fmt.Errorf("FAT32 partition has no data clusters")
 	}
-	maxCluster := uint32(2 + clusterCount - 1)
-	if fatEntries := uint32((fat32Sectors * bps) / 4); fatEntries > 2 && maxCluster >= fatEntries {
-		maxCluster = fatEntries - 1
+	fatEntries := (fat32Sectors * bps) / 4
+	if fatEntries <= 2 {
+		return nil, fmt.Errorf("FAT32 table too small (%d entries)", fatEntries)
 	}
+	maxClus64 := uint64(2) + clusterCount - 1
+	if maxClus64 >= fatEntries {
+		maxClus64 = fatEntries - 1
+	}
+	if maxClus64 > uint64(MaxFAT32DataCluster) {
+		maxClus64 = uint64(MaxFAT32DataCluster)
+	}
+	if maxClus64 < 2 {
+		return nil, fmt.Errorf("FAT32 partition has no valid data clusters")
+	}
+	maxCluster := uint32(maxClus64)
 	if rootClus > maxCluster {
 		return nil, fmt.Errorf("FAT32 root cluster %d exceeds max cluster %d", rootClus, maxCluster)
 	}
@@ -99,7 +113,7 @@ func OpenFAT32(d BlockReader, partOffset uint64) (*FAT32, error) {
 }
 
 func (f *FAT32) validCluster(c uint32) bool {
-	return c >= 2 && c <= f.MaxCluster
+	return c >= 2 && c <= f.MaxCluster && c <= MaxFAT32DataCluster
 }
 
 // ClusterOffset returns the byte offset of cluster c relative to the reader.
@@ -152,10 +166,11 @@ func (f *FAT32) WriteFAT(c uint32, val uint32) error {
 }
 
 // ClusterChain follows the FAT32 cluster chain starting at first, rejecting
-// invalid/out-of-range clusters and cycles, and capping length by maxBytes.
+// invalid/out-of-range clusters, reserved/bad/EOC starts, cycles, and chains
+// exceeding maxBytes without reaching EOC.
 func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 	if !f.validCluster(first) {
-		return nil, fmt.Errorf("FAT32 start cluster %d out of range [2..%d]", first, f.MaxCluster)
+		return nil, fmt.Errorf("FAT32 start cluster %d out of range [2..%d]", first, min(f.MaxCluster, MaxFAT32DataCluster))
 	}
 	if maxBytes == 0 {
 		maxBytes = MaxDefaultReadBytes
@@ -163,13 +178,16 @@ func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 	var chain []uint32
 	seen := make(map[uint32]bool)
 	c := first
-	maxClusters := int(maxBytes/f.ClusterSize) + 2
-	for len(chain) < maxClusters {
+	maxClusters := maxBytes/f.ClusterSize + 2
+	if limit := uint64(min(f.MaxCluster, MaxFAT32DataCluster) - 1); maxClusters > limit {
+		maxClusters = limit
+	}
+	for uint64(len(chain)) < maxClusters {
 		if c >= FATEOC {
 			return chain, nil
 		}
 		if !f.validCluster(c) {
-			return nil, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, f.MaxCluster)
+			return nil, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, min(f.MaxCluster, MaxFAT32DataCluster))
 		}
 		if seen[c] {
 			return nil, fmt.Errorf("FAT32 cluster loop at %d", c)
@@ -182,14 +200,23 @@ func (f *FAT32) ClusterChain(first uint32, maxBytes uint64) ([]uint32, error) {
 		}
 		c = next
 	}
-	return chain, nil
+	if c >= FATEOC {
+		return chain, nil
+	}
+	if !f.validCluster(c) {
+		return nil, fmt.Errorf("FAT32 cluster %d out of range [2..%d]", c, min(f.MaxCluster, MaxFAT32DataCluster))
+	}
+	if seen[c] {
+		return nil, fmt.Errorf("FAT32 cluster loop at %d", c)
+	}
+	return nil, fmt.Errorf("FAT32 cluster chain exceeds limit (%d clusters)", maxClusters)
 }
 
 // ReadChain reads up to exactBytes (or the whole chain if exactBytes <= 0)
 // starting at cluster start.
 func (f *FAT32) ReadChain(start uint32, exactBytes int64) ([]byte, error) {
-	var maxBytes uint64
-	if exactBytes > 0 {
+	maxBytes := uint64(MaxDefaultReadBytes)
+	if exactBytes > 0 && uint64(exactBytes) > maxBytes {
 		maxBytes = uint64(exactBytes)
 	}
 	chain, err := f.ClusterChain(start, maxBytes)

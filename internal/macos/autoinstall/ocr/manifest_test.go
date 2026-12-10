@@ -102,3 +102,25 @@ func TestWriteRapidOCRManifestFailurePreservesExistingTarget(t *testing.T) {
 		t.Fatalf("unexpected files left in dir after failure: %v", entries)
 	}
 }
+
+func TestPublishRapidOCRAssetRefusesToReplaceExistingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	existingDir := filepath.Join(dir, "a.onnx")
+	keepFile := filepath.Join(existingDir, "keep.txt")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(dir, ".a.onnx.dl")
+	if err := os.WriteFile(staged, []byte("new-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishRapidOCRAsset(dir, "a.onnx", staged, "0123456789abcdef"); err == nil {
+		t.Fatal("expected publishRapidOCRAsset to refuse replacing an existing directory")
+	}
+	if got, err := os.ReadFile(keepFile); err != nil || string(got) != "precious" {
+		t.Fatalf("existing directory contents disturbed: (%q, %v)", string(got), err)
+	}
+}
