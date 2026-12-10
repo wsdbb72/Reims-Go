@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Nwflower/reims-go/internal/fetch"
 )
 
 type fakeGitHub struct {
@@ -220,10 +222,10 @@ func TestListRemoteFollowsPagination(t *testing.T) {
 }
 
 func TestNextLinkStaysOnAPIHost(t *testing.T) {
-	if got := nextLink(`<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=9>; rel="last"`); got != "https://api.github.com/x?page=2" {
+	if got := fetch.NextLink(`<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=9>; rel="last"`); got != "https://api.github.com/x?page=2" {
 		t.Fatalf("nextLink = %q", got)
 	}
-	if got := nextLink(`<https://api.github.com/x?page=9>; rel="last"`); got != "" {
+	if got := fetch.NextLink(`<https://api.github.com/x?page=9>; rel="last"`); got != "" {
 		t.Fatalf("no next: %q", got)
 	}
 }

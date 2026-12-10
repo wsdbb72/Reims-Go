@@ -35,6 +35,20 @@ func ParseVMRef(key string) (VMRef, bool) {
 	return NewVMRef(driverID, name), true
 }
 
+// NormalizeVMKey canonicalizes either a qualified "<driver>:<name>" reference
+// or a bare VM name into a canonical "<driver>:<name>" map key (defaulting bare
+// names to BuiltinReimsMacOSDriverID). Returns "" for blank input.
+func NormalizeVMKey(vmRef string) string {
+	vmRef = strings.TrimSpace(vmRef)
+	if vmRef == "" {
+		return ""
+	}
+	if ref, ok := ParseVMRef(vmRef); ok {
+		return ref.Key()
+	}
+	return NewVMRef("", vmRef).Key()
+}
+
 func (v VMInfo) Ref() VMRef { return NewVMRef(v.DriverID, v.Name) }
 
 func foldedRefKey(driverID, name string) string {

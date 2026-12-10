@@ -1,7 +1,6 @@
 package ocr
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Nwflower/reims-go/pkg/archive"
 	"github.com/Nwflower/reims-go/pkg/atomicfile"
 )
 
@@ -232,12 +232,6 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 		return "", fmt.Errorf("offline bundle SHA-256 mismatch: got %s, want %s", actual, want)
 	}
 
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return "", fmt.Errorf("open zip bundle: %w", err)
-	}
-	defer zr.Close()
-
 	ocrDir := filepath.Join(strings.TrimSpace(dataDir), "ocr")
 	stageDir := ocrDir + ".staging"
 	_ = os.RemoveAll(stageDir)
@@ -258,57 +252,30 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	}
 
 	const maxUncompressed = 128 << 20
-	var totalBytes int64
 	seen := make(map[string]string, len(allowedFiles))
 	extractedHashes := make(map[string]string, len(allowedFiles))
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("zip symlink entry is not allowed: %s", f.Name)
-		}
-		if filepath.IsAbs(f.Name) || strings.Contains(f.Name, ":") {
-			return "", fmt.Errorf("zip entry uses absolute path: %s", f.Name)
-		}
-		normalized := strings.ReplaceAll(f.Name, "\\", "/")
-		clean := path.Clean(normalized)
-		if clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") || strings.Contains(clean, "/../") {
-			return "", fmt.Errorf("zip entry escapes target directory: %s", f.Name)
-		}
-		base := path.Base(clean)
-		if !allowedFiles[base] {
-			continue
-		}
-		if prev, dup := seen[base]; dup {
-			return "", fmt.Errorf("offline bundle contains duplicate entry for %s (%s and %s)", base, prev, f.Name)
-		}
-		seen[base] = f.Name
-		rc, err := f.Open()
-		if err != nil {
-			return "", err
-		}
-		outPath := filepath.Join(stageDir, base)
-		outFile, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			_ = rc.Close()
-			return "", err
-		}
-		fileHash := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(outFile, fileHash), io.LimitReader(rc, maxUncompressed-totalBytes+1))
-		closeErr := outFile.Close()
-		_ = rc.Close()
-		totalBytes += n
-		if copyErr != nil {
-			return "", copyErr
-		}
-		if closeErr != nil {
-			return "", closeErr
-		}
-		if totalBytes > maxUncompressed {
-			return "", errors.New("offline OCR bundle exceeds maximum uncompressed size")
-		}
-		extractedHashes[base] = strings.ToLower(hex.EncodeToString(fileHash.Sum(nil)))
+	if err := archive.ExtractZip(zipPath, stageDir, archive.Options{
+		MaxFiles:      len(allowedFiles),
+		MaxFileBytes:  maxUncompressed,
+		MaxTotalBytes: maxUncompressed,
+		FileMode:      0o644,
+		Filter: func(cleanName string, _ os.FileInfo) (string, bool, error) {
+			base := path.Base(cleanName)
+			if !allowedFiles[base] {
+				return "", false, nil
+			}
+			if prev, dup := seen[base]; dup {
+				return "", false, fmt.Errorf("offline bundle contains duplicate entry for %s (%s and %s)", base, prev, cleanName)
+			}
+			seen[base] = cleanName
+			return base, true, nil
+		},
+		OnFile: func(relPath, _ string, _ int64, sha256Hex string) error {
+			extractedHashes[relPath] = strings.ToLower(sha256Hex)
+			return nil
+		},
+	}); err != nil {
+		return "", err
 	}
 
 	for _, req := range []string{"RapidOcrOnnx.dll", "ch_PP-OCRv4_det_infer.onnx", "ch_PP-OCRv4_rec_infer.onnx", "ppocr_keys_v1.txt"} {

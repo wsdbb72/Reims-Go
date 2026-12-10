@@ -311,3 +311,97 @@ func safeTransportWith(
 	}
 	return tr
 }
+
+// RejectInternalHost fails when host is or resolves to a non-public address.
+func RejectInternalHost(ctx context.Context, host string, lookup LookupHostFunc) error {
+	check := func(ip net.IP) error {
+		if IsDisallowedPublicIP(ip) {
+			return fmt.Errorf("redirect to the internal address %s is not allowed", ip)
+		}
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return check(ip)
+	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := lookup(resolveCtx, host)
+	if err != nil {
+		return fmt.Errorf("resolve redirect host %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if err := check(ip.IP); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RedirectPolicy returns an http.Client CheckRedirect hook that bounds redirect
+// hops, blocks userinfo / non-HTTP(S) schemes / HTTPS->HTTP downgrades, and
+// validates redirect targets against allowedLoopback and public-IP rules.
+func RedirectPolicy(maxRedirects int, allowLoopbackRedirect bool, allowedLoopback *LoopbackEndpoint) func(req *http.Request, via []*http.Request) error {
+	if maxRedirects <= 0 {
+		maxRedirects = 10
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return errors.New("too many redirects")
+		}
+		if req.URL.User != nil {
+			return errors.New("redirect with user info is not allowed")
+		}
+		if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
+			return fmt.Errorf("redirect to scheme %q is not allowed", req.URL.Scheme)
+		}
+		if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return errors.New("redirect from HTTPS to plain HTTP is not allowed")
+		}
+		if allowedLoopback != nil && allowedLoopback.MatchesURL(req.URL) {
+			if allowLoopbackRedirect {
+				return nil
+			}
+			return errors.New("redirect to pinned loopback custom mirror is not allowed")
+		}
+		return RejectInternalHost(req.Context(), req.URL.Hostname(), nil)
+	}
+}
+
+// idleTimeoutConn resets the socket read deadline before every Read so a slow
+// but steadily progressing transfer is not terminated by a fixed total timeout.
+type idleTimeoutConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleTimeoutConn) Read(p []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Read(p)
+}
+
+// NewIdleHTTPClient returns an HTTP client honoring proxy/mirror configuration
+// with a per-read socket idle timeout instead of a fixed total transfer budget.
+func NewIdleHTTPClient(idle time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: ProxyFromEnvOrSystem,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &idleTimeoutConn{Conn: conn, idle: idle}, nil
+		},
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: idle,
+	}
+	return &http.Client{Transport: WrapRoundTripper(tr)}
+}

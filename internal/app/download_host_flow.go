@@ -1,13 +1,10 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -91,41 +88,7 @@ func downloadRoots(mgr *plugin.Manager, pluginID, dataRoot string) []string {
 }
 
 func isHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, r := range s {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
-			return false
-		}
-	}
-	return true
-}
-
-// rejectInternalHost fails for hosts that resolve to this machine or a
-// private network, so a redirect cannot reach services behind the firewall.
-func rejectInternalHost(host string) error {
-	check := func(ip net.IP) error {
-		if netproxy.IsDisallowedPublicIP(ip) {
-			return fmt.Errorf("redirect to the internal address %s is not allowed", ip)
-		}
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return check(ip)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("resolve redirect host %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if err := check(ip.IP); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fetch.IsSHA256Hex(s)
 }
 
 // safeDownloadClient follows at most ten redirects, never from HTTPS to plain
@@ -138,32 +101,10 @@ func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopb
 		allowedLoopback, _ = netproxy.ResolveLoopbackEndpoint(context.Background(), initial, nil)
 	}
 	tr := netproxy.SafeTransport(connectTimeout, allowedLoopback)
-	client := &http.Client{Transport: netproxy.WrapRoundTripper(tr)}
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= downloadMaxRedirects {
-			return errors.New("too many redirects")
-		}
-		if req.URL.User != nil {
-			return errors.New("redirect with user info is not allowed")
-		}
-		if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
-			return fmt.Errorf("redirect to scheme %q is not allowed", req.URL.Scheme)
-		}
-		if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return errors.New("redirect from HTTPS to plain HTTP is not allowed")
-		}
-		if allowedLoopback != nil && allowedLoopback.MatchesURL(req.URL) {
-			if allowLoopbackRedirect {
-				return nil
-			}
-			return errors.New("redirect to pinned loopback custom mirror is not allowed")
-		}
-		if err := rejectInternalHost(req.URL.Hostname()); err != nil {
-			return err
-		}
-		return nil
+	return &http.Client{
+		Transport:     netproxy.WrapRoundTripper(tr),
+		CheckRedirect: netproxy.RedirectPolicy(downloadMaxRedirects, allowLoopbackRedirect, allowedLoopback),
 	}
-	return client
 }
 
 // resolveExpectedSum reads a SHA-256 from a checksum document: a sums file
@@ -181,23 +122,7 @@ func resolveExpectedSum(ctx context.Context, client *http.Client, sumsURL, name 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download checksum: HTTP %d", resp.StatusCode)
 	}
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 1<<20))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 0 || !isHex64(fields[0]) {
-			continue
-		}
-		switch {
-		case len(fields) == 1 && name == "":
-			return strings.ToLower(fields[0]), nil
-		case len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == name:
-			return strings.ToLower(fields[0]), nil
-		}
-	}
-	if name == "" {
-		return "", errors.New("the checksum document holds no SHA-256")
-	}
-	return "", fmt.Errorf("the checksum document has no entry for %s", name)
+	return fetch.ParseChecksumDoc(resp.Body, name)
 }
 
 type downloadEvent struct {
@@ -250,7 +175,7 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 			if err != nil {
 				return nil, err
 			}
-		} else if hostErr := rejectInternalHost(parsed.Hostname()); hostErr != nil {
+		} else if hostErr := netproxy.RejectInternalHost(reqCtx, parsed.Hostname(), nil); hostErr != nil {
 			return nil, hostErr
 		}
 		origin := parsed.Scheme + "://" + parsed.Host

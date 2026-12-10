@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -67,7 +66,7 @@ func EnsureCachedAsset(ctx context.Context, xdgCacheDir string, asset PinnedAsse
 		return err
 	}
 	if client == nil {
-		client = newIdleHTTPClient(60 * time.Second)
+		client = netproxy.NewIdleHTTPClient(60 * time.Second)
 	}
 	if onUpdate != nil {
 		onUpdate(Update{Kind: KindStep, Message: asset.Step, Percent: -1})
@@ -163,35 +162,4 @@ func fileMatchesSHA256(path, want string) (bool, error) {
 		return false, err
 	}
 	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want), nil
-}
-
-// idleTimeoutConn resets the socket read deadline before every Read, so a slow
-// but steadily progressing stream is never killed by a fixed total duration.
-type idleTimeoutConn struct {
-	net.Conn
-	idle time.Duration
-}
-
-func (c *idleTimeoutConn) Read(p []byte) (int, error) {
-	if c.idle > 0 {
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
-	}
-	return c.Conn.Read(p)
-}
-
-func newIdleHTTPClient(idle time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		Proxy: netproxy.ProxyFromEnvOrSystem,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return &idleTimeoutConn{Conn: conn, idle: idle}, nil
-		},
-		TLSHandshakeTimeout:   30 * time.Second,
-		ResponseHeaderTimeout: idle,
-	}
-	return &http.Client{Transport: netproxy.WrapRoundTripper(tr)}
 }

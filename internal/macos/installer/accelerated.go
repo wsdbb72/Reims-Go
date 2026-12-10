@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/Nwflower/reims-go/internal/downloader"
 	"github.com/Nwflower/reims-go/internal/host"
+	"github.com/Nwflower/reims-go/internal/macos/diskfs"
 )
 
 func resolveOfflineRelease(releases []Release, version string) (Release, bool) {
@@ -346,166 +346,69 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 	}
 	defer f.Close()
 
-	// Validate GPT signature at LBA 1.
-	var hdr [512]byte
-	if _, err := f.ReadAt(hdr[:], 512); err != nil || string(hdr[:8]) != "EFI PART" {
-		return nil, false
-	}
-	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
-	if entrySize < 128 || entrySize > 512 {
+	reader := diskfs.NewFileReader(f)
+	parts, err := diskfs.ReadGPTPartitions(reader)
+	if err != nil || len(parts) < 2 {
 		return nil, false
 	}
 	// Partition 2 (index 1) is the FAT32 Recovery partition.
-	ent := make([]byte, entrySize)
-	if _, err := f.ReadAt(ent, 1024+int64(entrySize)); err != nil {
+	part := parts[1]
+	if part.FirstLBA == 0 || part.LastLBA <= part.FirstLBA {
 		return nil, false
 	}
-	firstLBA := binary.LittleEndian.Uint64(ent[32:40])
-	lastLBA := binary.LittleEndian.Uint64(ent[40:48])
-	if firstLBA == 0 || lastLBA <= firstLBA {
+	fs, err := diskfs.OpenFAT32(reader, part.ByteOffset())
+	if err != nil {
 		return nil, false
-	}
-	partOff := int64(firstLBA) * 512
-	var boot [512]byte
-	if _, err := f.ReadAt(boot[:], partOff); err != nil || boot[510] != 0x55 || boot[511] != 0xAA {
-		return nil, false
-	}
-	bps := int64(binary.LittleEndian.Uint16(boot[11:13]))
-	spc := int64(boot[13])
-	rsvd := int64(binary.LittleEndian.Uint16(boot[14:16]))
-	numFATs := int64(boot[16])
-	fatSz := int64(binary.LittleEndian.Uint32(boot[36:40]))
-	rootClus := uint32(binary.LittleEndian.Uint32(boot[44:48]))
-	if bps != 512 || spc == 0 || fatSz == 0 || rootClus < 2 {
-		return nil, false
-	}
-	fatOff := partOff + rsvd*bps
-	dataOff := partOff + (rsvd+numFATs*fatSz)*bps
-	clusSize := spc * bps
-
-	nextCluster := func(c uint32) uint32 {
-		var b [4]byte
-		if _, err := f.ReadAt(b[:], fatOff+int64(c)*4); err != nil {
-			return 0x0FFFFFFF
-		}
-		return binary.LittleEndian.Uint32(b[:]) & 0x0FFFFFFF
-	}
-	readChain := func(start uint32, maxBytes int64) ([]byte, bool) {
-		var out bytes.Buffer
-		c := start
-		for hops := 0; c >= 2 && c < 0x0FFFFFF8 && hops < 1<<20; hops++ {
-			buf := make([]byte, clusSize)
-			if _, err := f.ReadAt(buf, dataOff+int64(c-2)*clusSize); err != nil {
-				return nil, false
-			}
-			out.Write(buf)
-			if maxBytes > 0 && int64(out.Len()) >= maxBytes {
-				return out.Bytes()[:maxBytes], true
-			}
-			c = nextCluster(c)
-		}
-		if maxBytes > 0 && int64(out.Len()) < maxBytes {
-			return nil, false
-		}
-		return out.Bytes(), true
 	}
 
-	type fatEntry struct {
-		name string
-		attr byte
-		clus uint32
-		size uint32
-	}
-	parseDir := func(dirBytes []byte) []fatEntry {
-		var out []fatEntry
-		for i := 0; i+32 <= len(dirBytes); i += 32 {
-			e := dirBytes[i : i+32]
-			if e[0] == 0x00 {
-				break
-			}
-			if e[0] == 0xE5 || e[11] == 0x0F {
-				continue
-			}
-			name := strings.TrimSpace(string(e[0:8]))
-			ext := strings.TrimSpace(string(e[8:11]))
-			if ext != "" {
-				name += "." + ext
-			}
-			hi := uint32(binary.LittleEndian.Uint16(e[20:22]))
-			lo := uint32(binary.LittleEndian.Uint16(e[26:28]))
-			out = append(out, fatEntry{
-				name: strings.ToUpper(name),
-				attr: e[11],
-				clus: (hi << 16) | lo,
-				size: binary.LittleEndian.Uint32(e[28:32]),
-			})
-		}
-		return out
-	}
-
-	rootBytes, ok := readChain(rootClus, 0)
-	if !ok {
+	rootEntries, err := fs.ReadDir(fs.RootCluster)
+	if err != nil {
 		return nil, false
 	}
 	var bootDirClus uint32
-	for _, e := range parseDir(rootBytes) {
-		if (e.attr&0x10) != 0 && (strings.HasPrefix(e.name, "COM") || strings.Contains(e.name, "BOO")) {
-			bootDirClus = e.clus
+	for _, e := range rootEntries {
+		upper := strings.ToUpper(e.ShortName)
+		if (e.Attr&0x10) != 0 && (strings.HasPrefix(upper, "COM") || strings.Contains(upper, "BOO")) {
+			bootDirClus = e.FirstCluster
 			break
 		}
 	}
 	if bootDirClus < 2 {
 		return nil, false
 	}
-	subBytes, ok := readChain(bootDirClus, 0)
-	if !ok {
+	subEntries, err := fs.ReadDir(bootDirClus)
+	if err != nil {
 		return nil, false
 	}
-	var dmgEnt, chuEnt fatEntry
-	for _, e := range parseDir(subBytes) {
-		if (e.attr & 0x10) != 0 {
+	var dmgEnt, chuEnt diskfs.DirEntry
+	for _, e := range subEntries {
+		if (e.Attr & 0x10) != 0 {
 			continue
 		}
-		if strings.HasSuffix(e.name, ".DMG") {
+		upper := strings.ToUpper(e.ShortName)
+		if strings.HasSuffix(upper, ".DMG") {
 			dmgEnt = e
-		} else if strings.HasSuffix(e.name, ".CHU") {
+		} else if strings.HasSuffix(upper, ".CHU") {
 			chuEnt = e
 		}
 	}
-	if dmgEnt.clus < 2 || dmgEnt.size < 1<<20 || chuEnt.clus < 2 || chuEnt.size < 36 || chuEnt.size > 16<<20 {
+	if dmgEnt.FirstCluster < 2 || dmgEnt.Size < 1<<20 || chuEnt.FirstCluster < 2 || chuEnt.Size < 36 || chuEnt.Size > 16<<20 {
 		return nil, false
 	}
 
-	chuBytes, ok := readChain(chuEnt.clus, int64(chuEnt.size))
-	if !ok {
+	chuBytes, err := fs.ReadChain(chuEnt.FirstCluster, int64(chuEnt.Size))
+	if err != nil {
 		return nil, false
 	}
 	cl, err := parseSignedRecoveryChunklist(chuBytes)
-	if err != nil || cl.TotalSize != int64(dmgEnt.size) {
+	if err != nil || cl.TotalSize != int64(dmgEnt.Size) {
 		return nil, false
 	}
 
-	// Verify whether BaseSystem.dmg occupies a single contiguous cluster run.
-	needClusters := (int64(dmgEnt.size) + clusSize - 1) / clusSize
-	contiguous := true
-	cur := dmgEnt.clus
-	for i := int64(0); i < needClusters; i++ {
-		if cur != dmgEnt.clus+uint32(i) {
-			contiguous = false
-			break
-		}
-		next := nextCluster(cur)
-		if i+1 < needClusters && (next < 2 || next >= 0x0FFFFFF8) {
-			contiguous = false
-			break
-		}
-		cur = next
-	}
-
 	info := &recoveryPartitionInfo{
-		dmgOffset:  dataOff + int64(dmgEnt.clus-2)*clusSize,
-		dmgSize:    int64(dmgEnt.size),
-		contiguous: contiguous,
+		dmgOffset:  int64(fs.ClusterOffset(dmgEnt.FirstCluster)),
+		dmgSize:    int64(dmgEnt.Size),
+		contiguous: fs.IsContiguous(dmgEnt.FirstCluster, int64(dmgEnt.Size)),
 		chunklist:  chuBytes,
 	}
 	if !verifyData {
@@ -513,7 +416,8 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 	}
 
 	// Stream BaseSystem.dmg clusters sequentially and verify every CNKL chunk SHA-256.
-	c := dmgEnt.clus
+	c := dmgEnt.FirstCluster
+	clusSize := int64(fs.ClusterSize)
 	var remInClus int64
 	clusBuf := make([]byte, clusSize)
 	var clusPos int64
@@ -521,13 +425,17 @@ func inspectRecoveryPartition(imagePath string, verifyData bool) (*recoveryParti
 		off := 0
 		for off < len(p) {
 			if remInClus == 0 {
-				if c < 2 || c >= 0x0FFFFFF8 {
+				if c < 2 || c >= diskfs.FATEOC {
 					return io.ErrUnexpectedEOF
 				}
-				if _, err := f.ReadAt(clusBuf, dataOff+int64(c-2)*clusSize); err != nil {
+				if err := reader.ReadAt(fs.ClusterOffset(c), clusBuf); err != nil {
 					return err
 				}
-				c = nextCluster(c)
+				next, err := fs.ReadFAT(c)
+				if err != nil {
+					return err
+				}
+				c = next
 				clusPos = 0
 				remInClus = clusSize
 			}

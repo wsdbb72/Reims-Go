@@ -6,13 +6,9 @@ package app
 // running; Guest Tools reconnects once the new window is up.
 
 import (
-	"archive/zip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +22,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/netproxy"
 	"github.com/Nwflower/reims-go/internal/selfupdate"
 	"github.com/Nwflower/reims-go/internal/version"
+	"github.com/Nwflower/reims-go/pkg/archive"
 )
 
 // appUpdateTaskKind is the task kind the frontend watches for update host.
@@ -155,49 +152,41 @@ func downloadAppUpdate(ctx context.Context, info version.UpdateInfo, dir string,
 // extractAppUpdateZip extracts the single Windows executable from a verified
 // release .zip into dir and returns its path and SHA-256 digest.
 func extractAppUpdateZip(zipPath, dir string) (string, string, error) {
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return "", "", fmt.Errorf("open update archive: %w", err)
-	}
-	defer zr.Close()
-
 	const maxUpdateExeBytes = 256 << 20 // 256 MiB safety cap against zip bombs
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		base := filepath.Base(f.Name)
-		if base == "." || base == ".." || strings.ContainsAny(f.Name, `/\`) {
-			continue
-		}
-		lower := strings.ToLower(base)
-		if !strings.HasSuffix(lower, ".exe") || strings.Contains(lower, "-cli-") {
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return "", "", fmt.Errorf("read %s from update archive: %w", base, err)
-		}
-		dest := filepath.Join(dir, base)
-		out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-		if err != nil {
-			_ = rc.Close()
-			return "", "", fmt.Errorf("create extracted update %s: %w", base, err)
-		}
-		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(rc, maxUpdateExeBytes+1))
-		closeErr := errors.Join(rc.Close(), out.Close())
-		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(dest)
-			return "", "", fmt.Errorf("extract %s from update archive: %w", base, errors.Join(copyErr, closeErr))
-		}
-		if n > maxUpdateExeBytes {
-			_ = os.Remove(dest)
-			return "", "", fmt.Errorf("extracted update %s exceeds %d byte limit", base, maxUpdateExeBytes)
-		}
-		return dest, hex.EncodeToString(h.Sum(nil)), nil
+	var (
+		picked   bool
+		destPath string
+		destHash string
+	)
+	err := archive.ExtractZip(zipPath, dir, archive.Options{
+		MaxFiles:      1,
+		MaxFileBytes:  maxUpdateExeBytes,
+		MaxTotalBytes: maxUpdateExeBytes,
+		FileMode:      0o755,
+		Filter: func(cleanName string, _ os.FileInfo) (string, bool, error) {
+			if picked || strings.Contains(cleanName, "/") {
+				return "", false, nil
+			}
+			lower := strings.ToLower(cleanName)
+			if !strings.HasSuffix(lower, ".exe") || strings.Contains(lower, "-cli-") {
+				return "", false, nil
+			}
+			picked = true
+			return cleanName, true, nil
+		},
+		OnFile: func(_ string, absPath string, _ int64, sha256Hex string) error {
+			destPath = absPath
+			destHash = sha256Hex
+			return nil
+		},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("extract update archive: %w", err)
 	}
-	return "", "", errors.New("update archive does not contain a Windows executable")
+	if destPath == "" {
+		return "", "", errors.New("update archive does not contain a Windows executable")
+	}
+	return destPath, destHash, nil
 }
 
 // InstallAppUpdate swaps the downloaded update in for the running executable,

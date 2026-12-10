@@ -14,6 +14,7 @@ import (
 
 	"github.com/Nwflower/reims-go/internal/filelock"
 	"github.com/Nwflower/reims-go/internal/qmp"
+	"github.com/Nwflower/reims-go/internal/syncutil"
 )
 
 const vmLifecycleLockFile = ".reims-go-vm-operation.lock"
@@ -21,14 +22,8 @@ const vmLifecycleLockFile = ".reims-go-vm-operation.lock"
 // Manager arbitrates screen and input operations so concurrent host features
 // never open competing QMP clients for the same VM.
 type Manager struct {
-	mu    sync.Mutex
-	locks map[string]*vmLock
+	locks syncutil.KeyedMutex
 	dial  func(context.Context, string) (qmpSession, error)
-}
-
-type vmLock struct {
-	semaphore chan struct{}
-	users     int
 }
 
 type lockScopeKey struct{}
@@ -48,7 +43,6 @@ type qmpSession interface {
 
 func NewManager() *Manager {
 	return &Manager{
-		locks: make(map[string]*vmLock),
 		dial: func(ctx context.Context, vmDir string) (qmpSession, error) {
 			return qmp.Dial(ctx, "unix", qmp.SocketPath(vmDir))
 		},
@@ -385,32 +379,7 @@ func (m *Manager) acquire(ctx context.Context, vmDir string) (func(), error) {
 	if m.hasLockScope(ctx, key) {
 		return func() {}, nil
 	}
-
-	m.mu.Lock()
-	if m.locks == nil {
-		m.locks = make(map[string]*vmLock)
-	}
-	lock := m.locks[key]
-	if lock == nil {
-		lock = &vmLock{semaphore: make(chan struct{}, 1)}
-		m.locks[key] = lock
-	}
-	lock.users++
-	m.mu.Unlock()
-
-	select {
-	case lock.semaphore <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-lock.semaphore
-				m.release(key, lock)
-			})
-		}, nil
-	case <-ctx.Done():
-		m.release(key, lock)
-		return nil, ctx.Err()
-	}
+	return m.locks.Acquire(ctx, key)
 }
 
 func (m *Manager) hasLockScope(ctx context.Context, key string) bool {
@@ -419,15 +388,6 @@ func (m *Manager) hasLockScope(ctx context.Context, key string) bool {
 	}
 	scope, ok := ctx.Value(lockScopeKey{}).(*lockScope)
 	return ok && scope.manager == m && scope.key == key && scope.active.Load()
-}
-
-func (m *Manager) release(key string, lock *vmLock) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	lock.users--
-	if lock.users == 0 && m.locks[key] == lock {
-		delete(m.locks, key)
-	}
 }
 
 func lockKey(vmDir string) (string, error) {

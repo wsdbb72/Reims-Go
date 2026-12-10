@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"archive/zip"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -17,10 +16,12 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/fetch"
 	"github.com/Nwflower/reims-go/internal/i18n"
+	"github.com/Nwflower/reims-go/internal/syncutil"
+	"github.com/Nwflower/reims-go/pkg/archive"
 )
 
 var (
@@ -29,7 +30,7 @@ var (
 	reKeymapName      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 )
 
-var packageInstallLocks sync.Map // plugin parent directory -> *sync.Mutex
+var packageInstallLocks syncutil.KeyedMutex
 
 // ForbiddenMarketPatterns enforces §1.3 & §9 market redlines: reject Apple
 // proprietary payloads, closed firmware, and SMBIOS literal secrets.
@@ -658,10 +659,8 @@ func InstallArchive(layout PluginsLayout, archivePath string, opts PackageInstal
 	parentDir := filepath.Clean(filepath.Dir(finalDir))
 	backupDir := ""
 	activationErr := func() error {
-		lock, _ := packageInstallLocks.LoadOrStore(parentDir, &sync.Mutex{})
-		installMu := lock.(*sync.Mutex)
-		installMu.Lock()
-		defer installMu.Unlock()
+		unlockInstall := packageInstallLocks.Lock(parentDir)
+		defer unlockInstall()
 
 		if err := os.MkdirAll(parentDir, 0o755); err != nil {
 			return err
@@ -946,77 +945,12 @@ func CheckCSSAgainstContract(css string, contract UIContract) []string {
 const maxPluginArchiveBytes = int64(512 << 20)
 
 func extractPluginZip(archivePath, destDir string) error {
-	r, err := zip.OpenReader(archivePath)
-	if err != nil {
-		return fmt.Errorf("open plugin zip: %w", err)
-	}
-	defer r.Close()
-	const (
-		maxZipFiles      = 2048
-		maxZipFileBytes  = int64(256 << 20)
-		maxZipTotalBytes = maxPluginArchiveBytes
-	)
-	if len(r.File) > maxZipFiles {
-		return fmt.Errorf("plugin zip exceeds maximum file count (%d)", maxZipFiles)
-	}
-	var totalWritten int64
-	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
-	for _, f := range r.File {
-		if f.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink entries are forbidden in plugin zip: %s", f.Name)
-		}
-		target := filepath.Join(destDir, filepath.FromSlash(f.Name))
-		if !strings.HasPrefix(filepath.Clean(target), cleanDest) && filepath.Clean(target) != filepath.Clean(destDir) {
-			return fmt.Errorf("illegal path in plugin zip: %s", f.Name)
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.Create(target)
-		if err != nil {
-			_ = rc.Close()
-			return err
-		}
-		// Cap single extracted file and cumulative archive bytes to prevent zip bombs.
-		n, copyErr := io.Copy(out, io.LimitReader(rc, maxZipFileBytes+1))
-		_ = rc.Close()
-		closeErr := out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if n > maxZipFileBytes {
-			return fmt.Errorf("plugin zip entry %s exceeds max file size", f.Name)
-		}
-		totalWritten += n
-		if totalWritten > maxZipTotalBytes {
-			return errors.New("plugin zip exceeds maximum total extracted size")
-		}
-		// os.Create applies 0666 &^ umask, so an entry that ships as 0755 in the
-		// archive is created without its execute bits. Sidecar drivers have to stay
-		// executable, so restore execute bits while keeping owner read/write (so
-		// Windows never marks 0555 entries read-only) and stripping group/world
-		// write bits.
-		if mode := f.Mode(); mode&0o111 != 0 {
-			safeMode := (mode.Perm() & 0o755) | 0o600
-			if err := os.Chmod(target, safeMode); err != nil {
-				return fmt.Errorf("restore permissions for plugin zip entry %s: %w", f.Name, err)
-			}
-		}
-	}
-	return nil
+	return archive.ExtractZip(archivePath, destDir, archive.Options{
+		MaxFiles:         2048,
+		MaxFileBytes:     256 << 20,
+		MaxTotalBytes:    maxPluginArchiveBytes,
+		PreserveExecBits: true,
+	})
 }
 
 func checkMarketRedlines(root string) error {
@@ -1154,14 +1088,5 @@ func validateDiskContributions(m Manifest, rootDir string) error {
 }
 
 func fileSHA256Hex(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return fetch.FileSHA256(p)
 }

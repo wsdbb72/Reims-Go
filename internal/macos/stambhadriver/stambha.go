@@ -282,7 +282,7 @@ func (d *StambhaDriver) launchPlan(ctx context.Context, vmDir string, profile st
 	env := rt.BuildChildEnv(&cfg, inst)
 	cmd := exec.CommandContext(ctx, engine, args...)
 	cmd.Env = env
-	stambhaHideConsole(cmd)
+	host.HideConsole(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -729,9 +729,7 @@ func (d *StambhaDriver) Start(ctx context.Context, req driver.StartRequest) (dri
 		}
 		// Two profiles can refer to one external image. Serialize the disk
 		// check and startup across clients before either marks its VM running.
-		wait, cancel := context.WithTimeout(ctx, 30*time.Second)
-		release, err := filelock.Acquire(wait, filepath.Join(filepath.Dir(dir), ".disk-start.lock"), 0)
-		cancel()
+		release, err := filelock.AcquireTimeout(ctx, filepath.Join(filepath.Dir(dir), ".disk-start.lock"), 30*time.Second, 0)
 		if err != nil {
 			return err
 		}
@@ -990,7 +988,7 @@ func (d *StambhaDriver) ReadLogs(_ context.Context, name string, serial bool) (s
 func inspectStambhaImage(ctx context.Context, qemuImg, path string, env []string) (string, error) {
 	cmd := exec.CommandContext(ctx, qemuImg, "info", "--output=json", path)
 	cmd.Env = env
-	stambhaHideConsole(cmd)
+	host.HideConsole(cmd)
 	raw, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError

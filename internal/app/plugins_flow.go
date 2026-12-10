@@ -474,10 +474,7 @@ func (a *App) normalizeVMKey(vmRef string) string {
 	if vm, err := a.resolveComputerUseVMInfo(vmRef); err == nil {
 		return vm.Ref().Key()
 	}
-	if ref, ok := driver.ParseVMRef(vmRef); ok {
-		return ref.Key()
-	}
-	return vmKeyForDriver("", vmRef)
+	return driver.NormalizeVMKey(vmRef)
 }
 
 func (a *App) onPluginSettingsChanged(pluginID, vmName string) {

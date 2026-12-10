@@ -96,44 +96,11 @@ func EffectiveNetworkMode(networkEnabled bool, extraArgs string, record NetworkR
 
 // ReadVMNetworkEnabled 只读解析 vm.toml 中 [network] 节的 enabled 字段（永不改写 vm.toml）。
 func ReadVMNetworkEnabled(vmDir string) (bool, bool) {
-	if strings.TrimSpace(vmDir) == "" {
+	cfg, err := ReadVMToml(vmDir)
+	if err != nil || cfg.Network.Enabled == nil {
 		return false, false
 	}
-	raw, err := os.ReadFile(filepath.Join(vmDir, "vm.toml"))
-	if err != nil {
-		return false, false
-	}
-	inNetwork := false
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			section := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			inNetwork = strings.EqualFold(section, "network")
-			continue
-		}
-		if !inNetwork {
-			continue
-		}
-		key, val, ok := strings.Cut(trimmed, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "enabled") {
-			continue
-		}
-		if idx := strings.IndexByte(val, '#'); idx >= 0 {
-			val = val[:idx]
-		}
-		val = strings.ToLower(strings.TrimSpace(val))
-		if val == "true" {
-			return true, true
-		}
-		if val == "false" {
-			return false, true
-		}
-		return false, false
-	}
-	return false, false
+	return *cfg.Network.Enabled, true
 }
 
 // ReadVMNetworkMAC 只读解析 vm.toml 中 [network] 节的 mac 字段（永不改写 vm.toml）。
@@ -142,38 +109,18 @@ func ReadVMNetworkMAC(vmDir string) (string, error) {
 	if strings.TrimSpace(vmDir) == "" {
 		return "", networkError("directory_missing", nil)
 	}
-	raw, err := os.ReadFile(filepath.Join(vmDir, "vm.toml"))
+	cfg, err := ReadVMToml(vmDir)
 	if err != nil {
 		return "", networkError("args_mac_missing", err)
 	}
-	inNetwork := false
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			section := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			inNetwork = strings.EqualFold(section, "network")
-			continue
-		}
-		if !inNetwork {
-			continue
-		}
-		key, val, ok := strings.Cut(trimmed, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "mac") {
-			continue
-		}
-		if idx := strings.IndexByte(val, '#'); idx >= 0 {
-			val = val[:idx]
-		}
-		val = strings.Trim(strings.TrimSpace(val), `"'`)
-		if hw, err := net.ParseMAC(val); err == nil && len(hw) == 6 && hw[0]&1 == 0 {
-			return strings.ToLower(hw.String()), nil
-		}
-		return "", networkError("mac_invalid", nil)
+	if cfg.Network.MAC == nil {
+		return "", networkError("args_mac_missing", nil)
 	}
-	return "", networkError("args_mac_missing", nil)
+	val := strings.TrimSpace(*cfg.Network.MAC)
+	if hw, err := net.ParseMAC(val); err == nil && len(hw) == 6 && hw[0]&1 == 0 {
+		return strings.ToLower(hw.String()), nil
+	}
+	return "", networkError("mac_invalid", nil)
 }
 
 // VMUnixSocketPath 为桥接主通道或 Guest Tools 管理中继生成受 108 字节 sun_path 限制保护的 AF_UNIX 路径。

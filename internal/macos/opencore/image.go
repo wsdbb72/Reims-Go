@@ -1,7 +1,6 @@
 package opencore
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,25 +9,21 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode/utf16"
 
 	"github.com/Nwflower/reims-go/internal/host"
+	"github.com/Nwflower/reims-go/internal/macos/diskfs"
 )
 
 const (
-	sectorSize    = 512
-	maxReadBytes  = 16 << 20 // 16 MiB safety cap matching upstream reims-ctl
+	sectorSize    = diskfs.SectorSize
+	maxReadBytes  = diskfs.MaxDefaultReadBytes // 16 MiB safety cap matching upstream reims-ctl
 	qcow2Mask     = 0x00fffffffffffe00
 	qcow2Copied   = uint64(1) << 63
 	qcow2Compress = uint64(1) << 62
-	fatEOC        = uint32(0x0ffffff8)
 )
 
 var (
-	gptESPTypeGUID = [16]byte{
-		0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
-		0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
-	}
+	gptESPTypeGUID          = diskfs.ESPTypeGUID
 	errNeedsConvertFallback = errors.New("in-place qcow2 write requires qemu-img convert fallback")
 )
 
@@ -246,229 +241,33 @@ func openDisk(path string, rw bool) (diskIO, bool, error) {
 }
 
 func findESPStart(d diskIO) (uint64, error) {
-	var hdr [sectorSize]byte
-	if err := d.ReadAt(sectorSize, hdr[:]); err != nil {
-		return 0, err
+	esp, err := diskfs.FindGPTPartitionByType(d, diskfs.ESPTypeGUID)
+	if err != nil {
+		return 0, fmt.Errorf("GPT has no EFI System Partition: %w", err)
 	}
-	if string(hdr[:8]) != "EFI PART" {
-		return 0, fmt.Errorf("image has no GPT header")
-	}
-	partLBA := binary.LittleEndian.Uint64(hdr[72:80])
-	partCount := binary.LittleEndian.Uint32(hdr[80:84])
-	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
-	if entrySize < 128 || entrySize > 4096 {
-		return 0, fmt.Errorf("invalid GPT entry size %d", entrySize)
-	}
-	if partCount > 128 {
-		partCount = 128
-	}
-	table := make([]byte, uint64(partCount)*uint64(entrySize))
-	if err := d.ReadAt(partLBA*sectorSize, table); err != nil {
-		return 0, err
-	}
-	for i := uint32(0); i < partCount; i++ {
-		e := table[uint64(i)*uint64(entrySize) : uint64(i+1)*uint64(entrySize)]
-		if bytes.Equal(e[:16], gptESPTypeGUID[:]) {
-			firstLBA := binary.LittleEndian.Uint64(e[32:40])
-			return firstLBA * sectorSize, nil
-		}
-	}
-	return 0, fmt.Errorf("GPT has no EFI System Partition")
+	return esp.ByteOffset(), nil
 }
 
 type fat32FS struct {
-	disk        diskIO
-	fatOffset   uint64
-	numFATs     uint64
-	fatBytes    uint64
-	dataOffset  uint64
-	clusterSize uint64
-	rootCluster uint32
-	maxCluster  uint32
+	*diskfs.FAT32
+	disk diskIO
 }
 
-type fatEntry struct {
-	name         string
-	firstCluster uint32
-	size         uint32
-	dirEntryOff  uint64 // byte offset on disk of this 32-byte short directory entry
-}
+type fatEntry = diskfs.DirEntry
 
 func openFAT32(d diskIO, espStart uint64) (*fat32FS, error) {
-	var bpb [sectorSize]byte
-	if err := d.ReadAt(espStart, bpb[:]); err != nil {
-		return nil, err
-	}
-	bps := uint64(binary.LittleEndian.Uint16(bpb[11:13]))
-	spc := uint64(bpb[13])
-	reserved := uint64(binary.LittleEndian.Uint16(bpb[14:16]))
-	numFATs := uint64(bpb[16])
-	fat16Sectors := binary.LittleEndian.Uint16(bpb[22:24])
-	fat32Sectors := uint64(binary.LittleEndian.Uint32(bpb[36:40]))
-	totalSectors := uint64(binary.LittleEndian.Uint32(bpb[32:36]))
-	if totalSectors == 0 {
-		totalSectors = uint64(binary.LittleEndian.Uint16(bpb[19:21]))
-	}
-	if bpb[510] != 0x55 || bpb[511] != 0xaa || fat16Sectors != 0 || fat32Sectors == 0 {
-		return nil, fmt.Errorf("EFI System Partition is not FAT32")
-	}
-	if bps < 512 || spc == 0 || numFATs == 0 {
-		return nil, fmt.Errorf("invalid FAT32 geometry")
-	}
-	dataSectors := uint64(0)
-	metaSectors := reserved + numFATs*fat32Sectors
-	if totalSectors > metaSectors {
-		dataSectors = totalSectors - metaSectors
-	}
-	maxCluster := uint32(2 + dataSectors/spc - 1)
-	if fatEntries := uint32((fat32Sectors * bps) / 4); fatEntries > 2 && maxCluster >= fatEntries {
-		maxCluster = fatEntries - 1
-	}
-	return &fat32FS{
-		disk:        d,
-		fatOffset:   espStart + reserved*bps,
-		numFATs:     numFATs,
-		fatBytes:    fat32Sectors * bps,
-		dataOffset:  espStart + metaSectors*bps,
-		clusterSize: spc * bps,
-		rootCluster: binary.LittleEndian.Uint32(bpb[44:48]),
-		maxCluster:  maxCluster,
-	}, nil
-}
-
-func (f *fat32FS) clusterOffset(c uint32) uint64 {
-	return f.dataOffset + uint64(c-2)*f.clusterSize
-}
-
-func (f *fat32FS) readFAT(c uint32) (uint32, error) {
-	var b [4]byte
-	if err := f.disk.ReadAt(f.fatOffset+uint64(c)*4, b[:]); err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint32(b[:]) & 0x0fffffff, nil
-}
-
-func (f *fat32FS) writeFAT(c uint32, val uint32) error {
-	var cur [4]byte
-	if err := f.disk.ReadAt(f.fatOffset+uint64(c)*4, cur[:]); err != nil {
-		return err
-	}
-	preservedTop := binary.LittleEndian.Uint32(cur[:]) & 0xf0000000
-	var out [4]byte
-	binary.LittleEndian.PutUint32(out[:], preservedTop|(val&0x0fffffff))
-	for i := uint64(0); i < f.numFATs; i++ {
-		if err := f.disk.WriteAt(f.fatOffset+i*f.fatBytes+uint64(c)*4, out[:]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (f *fat32FS) clusterChain(first uint32) ([]uint32, error) {
-	var chain []uint32
-	seen := make(map[uint32]bool)
-	c := first
-	maxClusters := int(maxReadBytes/f.clusterSize) + 2
-	for c >= 2 && c < fatEOC && len(chain) < maxClusters {
-		if seen[c] {
-			return nil, fmt.Errorf("FAT32 cluster loop at %d", c)
-		}
-		seen[c] = true
-		chain = append(chain, c)
-		next, err := f.readFAT(c)
-		if err != nil {
-			return nil, err
-		}
-		c = next
-	}
-	return chain, nil
-}
-
-func decodeLFNPart(entry []byte) []uint16 {
-	u := make([]uint16, 0, 13)
-	for _, off := range []int{1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30} {
-		v := binary.LittleEndian.Uint16(entry[off : off+2])
-		if v == 0x0000 || v == 0xffff {
-			break
-		}
-		u = append(u, v)
-	}
-	return u
-}
-
-func decodeShortName(entry []byte) string {
-	base := strings.TrimRight(string(entry[0:8]), " ")
-	ext := strings.TrimRight(string(entry[8:11]), " ")
-	if ext != "" {
-		return base + "." + ext
-	}
-	return base
-}
-
-func (f *fat32FS) findInDir(dirCluster uint32, want string) (*fatEntry, error) {
-	chain, err := f.clusterChain(dirCluster)
+	fs, err := diskfs.OpenFAT32(d, espStart)
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, f.clusterSize)
-	var lfnParts [][]uint16
-	for _, c := range chain {
-		cOff := f.clusterOffset(c)
-		if err := f.disk.ReadAt(cOff, buf); err != nil {
-			return nil, err
-		}
-		for pos := 0; pos+32 <= len(buf); pos += 32 {
-			e := buf[pos : pos+32]
-			if e[0] == 0x00 {
-				return nil, nil
-			}
-			if e[0] == 0xe5 {
-				lfnParts = nil
-				continue
-			}
-			attr := e[11]
-			if attr == 0x0f {
-				lfnParts = append(lfnParts, decodeLFNPart(e))
-				continue
-			}
-			if attr&0x08 != 0 { // volume label
-				lfnParts = nil
-				continue
-			}
-			shortName := decodeShortName(e)
-			longName := ""
-			if len(lfnParts) > 0 {
-				var all []uint16
-				for i := len(lfnParts) - 1; i >= 0; i-- {
-					all = append(all, lfnParts[i]...)
-				}
-				longName = string(utf16.Decode(all))
-				lfnParts = nil
-			}
-			if strings.EqualFold(longName, want) || strings.EqualFold(shortName, want) {
-				cl := (uint32(binary.LittleEndian.Uint16(e[20:22])) << 16) | uint32(binary.LittleEndian.Uint16(e[26:28]))
-				sz := binary.LittleEndian.Uint32(e[28:32])
-				name := longName
-				if name == "" {
-					name = shortName
-				}
-				return &fatEntry{
-					name:         name,
-					firstCluster: cl,
-					size:         sz,
-					dirEntryOff:  cOff + uint64(pos),
-				}, nil
-			}
-		}
-	}
-	return nil, nil
+	return &fat32FS{FAT32: fs, disk: d}, nil
 }
 
 func (f *fat32FS) findPath(path string) (*fatEntry, error) {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	cur := f.rootCluster
+	cur := f.RootCluster
 	for i, part := range parts {
-		e, err := f.findInDir(cur, part)
+		e, err := f.FindInDir(cur, part)
 		if err != nil {
 			return nil, err
 		}
@@ -478,7 +277,7 @@ func (f *fat32FS) findPath(path string) (*fatEntry, error) {
 		if i == len(parts)-1 {
 			return e, nil
 		}
-		cur = e.firstCluster
+		cur = e.FirstCluster
 	}
 	return nil, nil
 }
@@ -491,43 +290,43 @@ func (f *fat32FS) readFile(path string) ([]byte, *fatEntry, error) {
 	if e == nil {
 		return nil, nil, fmt.Errorf("%s not found on EFI partition", path)
 	}
-	if uint64(e.size) > maxReadBytes {
-		return nil, nil, fmt.Errorf("%s is too large (%d bytes)", path, e.size)
+	if uint64(e.Size) > maxReadBytes {
+		return nil, nil, fmt.Errorf("%s is too large (%d bytes)", path, e.Size)
 	}
-	chain, err := f.clusterChain(e.firstCluster)
+	chain, err := f.ClusterChain(e.FirstCluster, maxReadBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	out := make([]byte, 0, e.size)
-	buf := make([]byte, f.clusterSize)
-	rem := uint64(e.size)
+	out := make([]byte, 0, e.Size)
+	buf := make([]byte, f.ClusterSize)
+	rem := uint64(e.Size)
 	for _, c := range chain {
 		if rem == 0 {
 			break
 		}
-		if err := f.disk.ReadAt(f.clusterOffset(c), buf); err != nil {
+		if err := f.disk.ReadAt(f.ClusterOffset(c), buf); err != nil {
 			return nil, nil, err
 		}
-		take := f.clusterSize
+		take := f.ClusterSize
 		if take > rem {
 			take = rem
 		}
 		out = append(out, buf[:take]...)
 		rem -= take
 	}
-	if uint32(len(out)) != e.size {
-		return nil, nil, fmt.Errorf("%s truncated (%d != %d)", path, len(out), e.size)
+	if uint32(len(out)) != e.Size {
+		return nil, nil, fmt.Errorf("%s truncated (%d != %d)", path, len(out), e.Size)
 	}
 	return out, e, nil
 }
 
 func (f *fat32FS) findFreeCluster(after uint32) (uint32, error) {
 	start := after + 1
-	if start < 2 || start > f.maxCluster {
+	if start < 2 || start > f.MaxCluster {
 		start = 2
 	}
-	for c := start; c <= f.maxCluster; c++ {
-		v, err := f.readFAT(c)
+	for c := start; c <= f.MaxCluster; c++ {
+		v, err := f.ReadFAT(c)
 		if err != nil {
 			return 0, err
 		}
@@ -536,7 +335,7 @@ func (f *fat32FS) findFreeCluster(after uint32) (uint32, error) {
 		}
 	}
 	for c := uint32(2); c < start; c++ {
-		v, err := f.readFAT(c)
+		v, err := f.ReadFAT(c)
 		if err != nil {
 			return 0, err
 		}
@@ -548,11 +347,11 @@ func (f *fat32FS) findFreeCluster(after uint32) (uint32, error) {
 }
 
 func (f *fat32FS) writeFile(e *fatEntry, data []byte, allowAlloc bool) error {
-	chain, err := f.clusterChain(e.firstCluster)
+	chain, err := f.ClusterChain(e.FirstCluster, maxReadBytes)
 	if err != nil {
 		return err
 	}
-	needed := (uint64(len(data)) + f.clusterSize - 1) / f.clusterSize
+	needed := (uint64(len(data)) + f.ClusterSize - 1) / f.ClusterSize
 	if needed == 0 {
 		needed = 1
 	}
@@ -566,10 +365,10 @@ func (f *fat32FS) writeFile(e *fatEntry, data []byte, allowAlloc bool) error {
 			if err != nil {
 				return err
 			}
-			if err := f.writeFAT(last, nextC); err != nil {
+			if err := f.WriteFAT(last, nextC); err != nil {
 				return err
 			}
-			if err := f.writeFAT(nextC, 0x0fffffff); err != nil {
+			if err := f.WriteFAT(nextC, 0x0fffffff); err != nil {
 				return err
 			}
 			chain = append(chain, nextC)
@@ -578,27 +377,27 @@ func (f *fat32FS) writeFile(e *fatEntry, data []byte, allowAlloc bool) error {
 	}
 
 	// Write payload across clusters, zero-padding the slack in the final cluster.
-	cBuf := make([]byte, f.clusterSize)
+	cBuf := make([]byte, f.ClusterSize)
 	for i := uint64(0); i < needed; i++ {
-		start := i * f.clusterSize
-		end := start + f.clusterSize
+		start := i * f.ClusterSize
+		end := start + f.ClusterSize
 		if end > uint64(len(data)) {
 			end = uint64(len(data))
 		}
 		clear(cBuf)
 		copy(cBuf, data[start:end])
-		if err := f.disk.WriteAt(f.clusterOffset(chain[i]), cBuf); err != nil {
+		if err := f.disk.WriteAt(f.ClusterOffset(chain[i]), cBuf); err != nil {
 			return err
 		}
 	}
 
 	// If the file shrank to fewer clusters, free the trailing clusters when allocating is allowed.
 	if allowAlloc && uint64(len(chain)) > needed {
-		if err := f.writeFAT(chain[needed-1], 0x0fffffff); err != nil {
+		if err := f.WriteFAT(chain[needed-1], 0x0fffffff); err != nil {
 			return err
 		}
 		for i := needed; i < uint64(len(chain)); i++ {
-			if err := f.writeFAT(chain[i], 0); err != nil {
+			if err := f.WriteFAT(chain[i], 0); err != nil {
 				return err
 			}
 		}
@@ -607,7 +406,7 @@ func (f *fat32FS) writeFile(e *fatEntry, data []byte, allowAlloc bool) error {
 	// Update 4-byte file size in the 32-byte FAT32 directory entry.
 	var szBuf [4]byte
 	binary.LittleEndian.PutUint32(szBuf[:], uint32(len(data)))
-	return f.disk.WriteAt(e.dirEntryOff+28, szBuf[:])
+	return f.disk.WriteAt(e.DirEntryOff+28, szBuf[:])
 }
 
 // ReadConfigPlist reads EFI/OC/config.plist from an OpenCore qcow2 or raw image.

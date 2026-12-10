@@ -1,13 +1,10 @@
 package runtime
 
 import (
-	"archive/tar"
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,10 +14,11 @@ import (
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/config"
+	"github.com/Nwflower/reims-go/internal/envutil"
 	"github.com/Nwflower/reims-go/internal/fetch"
 	"github.com/Nwflower/reims-go/internal/filelock"
 	"github.com/Nwflower/reims-go/internal/host"
-	"github.com/klauspost/compress/zstd"
+	"github.com/Nwflower/reims-go/pkg/archive"
 )
 
 type Manifest struct {
@@ -342,39 +340,7 @@ func BuildChildEnv(cfg *config.Config, rt Installed) []string {
 		overrides["REIMS_CTL_UTIL"] = rt.ReimsUtilPath()
 	}
 	host.ConfigureVulkanDrivers()
-	env := os.Environ()
-	out := make([]string, 0, len(env)+len(overrides))
-	seenPath := false
-	for _, kv := range env {
-		idx := strings.IndexByte(kv, '=')
-		if idx <= 0 {
-			continue
-		}
-		k := kv[:idx]
-		v := kv[idx+1:]
-		if strings.EqualFold(k, "PATH") {
-			out = append(out, k+"="+binDir+string(os.PathListSeparator)+v)
-			seenPath = true
-			continue
-		}
-		skip := false
-		for ok := range overrides {
-			if strings.EqualFold(k, ok) {
-				skip = true
-				break
-			}
-		}
-		if !skip {
-			out = append(out, kv)
-		}
-	}
-	if !seenPath {
-		out = append(out, "PATH="+binDir)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
+	return envutil.MergeEnv(os.Environ(), overrides, binDir)
 }
 
 // InstallFromArchive verifies and atomically extracts a .tar.zst or .zip runtime archive.
@@ -422,13 +388,9 @@ func InstallFromArchive(cfg *config.Config, archivePath string) (*Installed, err
 		return nil, err
 	}
 	for rel, expected := range m.SHA256 {
-		fp, isRoot, err := safeExtractPath(realBundle, rel)
-		if err != nil || isRoot {
-			return nil, fmt.Errorf("invalid manifest hash path %q", rel)
-		}
-		fp, err = evalWithinDest(realBundle, fp, rel)
+		fp, err := resolveContainedPath(realBundle, rel)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid manifest hash path %q: %w", rel, err)
 		}
 		got, err := fileSHA256(fp)
 		if err != nil {
@@ -639,235 +601,37 @@ func fileSHA256(path string) (string, error) {
 // extractTarZst decompresses and extracts a .tar.zst runtime archive in pure Go
 // (no dependency on Windows tar.exe libzstd support or an external zstd binary).
 func extractTarZst(archivePath, destDir string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("open archive: %w", err)
-	}
-	defer f.Close()
-
-	zr, err := zstd.NewReader(f)
-	if err != nil {
-		return fmt.Errorf("init zstd reader: %w", err)
-	}
-	defer zr.Close()
-
-	cleanDest := filepath.Clean(destDir)
-	realDest, err := filepath.EvalSymlinks(cleanDest)
-	if err != nil {
-		realDest = cleanDest
-	}
-
-	tr := tar.NewReader(zr)
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read tar.zst entry: %w", err)
-		}
-		switch hdr.Typeflag {
-		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
-			continue
-		}
-
-		target, isRoot, err := safeExtractPath(cleanDest, hdr.Name)
-		if err != nil {
-			return err
-		}
-
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if isRoot {
-				continue
-			}
-			if err := ensureWithinDest(realDest, filepath.Dir(target), hdr.Name); err != nil {
-				return err
-			}
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			if isRoot {
-				return fmt.Errorf("illegal tar file path: %s", hdr.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if err := ensureWithinDest(realDest, filepath.Dir(target), hdr.Name); err != nil {
-				return err
-			}
-			mode := (os.FileMode(hdr.Mode) & 0o777) | 0o600
-			if err := writeTarFile(target, tr, mode); err != nil {
-				return err
-			}
-		case tar.TypeLink:
-			if isRoot {
-				return fmt.Errorf("illegal tar hardlink path: %s", hdr.Name)
-			}
-			linkTarget, linkIsRoot, err := safeExtractPath(cleanDest, hdr.Linkname)
-			if err != nil || linkIsRoot {
-				return fmt.Errorf("illegal tar hardlink target %q for %s", hdr.Linkname, hdr.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			if err := ensureWithinDest(realDest, filepath.Dir(target), hdr.Name); err != nil {
-				return err
-			}
-			if err := ensureWithinDest(realDest, filepath.Dir(linkTarget), hdr.Linkname); err != nil {
-				return err
-			}
-			_ = os.Remove(target)
-			if err := os.Link(linkTarget, target); err != nil {
-				return fmt.Errorf("create hardlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
-			}
-		case tar.TypeSymlink:
-			if isRoot {
-				return fmt.Errorf("illegal tar symlink path: %s", hdr.Name)
-			}
-			normLink := strings.ReplaceAll(hdr.Linkname, "\\", "/")
-			if normLink == "" || strings.HasPrefix(normLink, "/") || filepath.IsAbs(hdr.Linkname) || filepath.VolumeName(hdr.Linkname) != "" || filepath.VolumeName(normLink) != "" {
-				return fmt.Errorf("illegal tar symlink target %q for %s", hdr.Linkname, hdr.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			realParent, err := evalWithinDest(realDest, filepath.Dir(target), hdr.Name)
-			if err != nil {
-				return err
-			}
-			resolved := filepath.Clean(filepath.Join(realParent, filepath.FromSlash(normLink)))
-			if !isWithinDir(realDest, resolved) {
-				return fmt.Errorf("illegal tar symlink target %q for %s", hdr.Linkname, hdr.Name)
-			}
-			_ = os.Remove(target)
-			if err := os.Symlink(filepath.FromSlash(normLink), target); err != nil {
-				// Windows without Developer Mode or admin rights denies os.Symlink;
-				// fall back to copying if the target is an already-extracted regular file.
-				if runtime.GOOS == "windows" {
-					if copyErr := copyFileIfRegular(resolved, target); copyErr == nil {
-						continue
-					}
-				}
-				return fmt.Errorf("create symlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
-			}
-		default:
-			return fmt.Errorf("unsupported tar entry type %q for %s", hdr.Typeflag, hdr.Name)
-		}
-	}
-	return nil
-}
-
-func safeExtractPath(cleanDest, rawName string) (target string, isRoot bool, err error) {
-	norm := strings.ReplaceAll(rawName, "\\", "/")
-	if norm == "" || strings.HasPrefix(norm, "/") || filepath.IsAbs(rawName) || filepath.VolumeName(rawName) != "" || filepath.VolumeName(norm) != "" {
-		return "", false, fmt.Errorf("illegal tar path: %s", rawName)
-	}
-	clean := path.Clean(norm)
-	if clean == "." {
-		return cleanDest, true, nil
-	}
-	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", false, fmt.Errorf("illegal tar path: %s", rawName)
-	}
-	target = filepath.Join(cleanDest, filepath.FromSlash(clean))
-	if !isWithinDir(cleanDest, filepath.Clean(target)) {
-		return "", false, fmt.Errorf("illegal tar path: %s", rawName)
-	}
-	return target, false, nil
-}
-
-func isWithinDir(baseDir, candidate string) bool {
-	base := filepath.Clean(baseDir)
-	cand := filepath.Clean(candidate)
-	if cand == base {
-		return true
-	}
-	return strings.HasPrefix(cand, base+string(os.PathSeparator))
-}
-
-func evalWithinDest(realDest, dir, entryName string) (string, error) {
-	realDir, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	if !isWithinDir(realDest, realDir) {
-		return "", fmt.Errorf("illegal tar path (symlink escape): %s", entryName)
-	}
-	return realDir, nil
-}
-
-func ensureWithinDest(realDest, dir, entryName string) error {
-	_, err := evalWithinDest(realDest, dir, entryName)
-	return err
-}
-
-func writeTarFile(target string, r io.Reader, mode os.FileMode) error {
-	_ = os.Remove(target)
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, r)
-	closeErr := out.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
-}
-
-func copyFileIfRegular(src, dst string) error {
-	info, err := os.Stat(src)
-	if err != nil || !info.Mode().IsRegular() {
-		return errors.New("not a regular file")
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	return writeTarFile(dst, in, (info.Mode()&0o777)|0o600)
+	return archive.ExtractTarZst(archivePath, destDir, archive.Options{
+		AllowSymlinks:  true,
+		AllowHardlinks: true,
+	})
 }
 
 func extractZip(archivePath, destDir string) error {
-	r, err := zip.OpenReader(archivePath)
+	return archive.ExtractZip(archivePath, destDir, archive.Options{})
+}
+
+func resolveContainedPath(realBase, rel string) (string, error) {
+	norm := strings.ReplaceAll(rel, "\\", "/")
+	if norm == "" || strings.HasPrefix(norm, "/") || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" || filepath.VolumeName(norm) != "" || strings.Contains(norm, ":") {
+		return "", fmt.Errorf("illegal path %q", rel)
+	}
+	clean := path.Clean(norm)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("illegal path %q", rel)
+	}
+	base := filepath.Clean(realBase)
+	cand := filepath.Clean(filepath.Join(base, filepath.FromSlash(clean)))
+	if !strings.HasPrefix(cand, base+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes base %q", rel)
+	}
+	resolved, err := filepath.EvalSymlinks(cand)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer r.Close()
-	for _, f := range r.File {
-		target := filepath.Join(destDir, f.Name)
-		if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(destDir)+string(os.PathSeparator)) {
-			return fmt.Errorf("illegal zip path: %s", f.Name)
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.Create(target)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, rc)
-		rc.Close()
-		closeErr := out.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
+	resolved = filepath.Clean(resolved)
+	if resolved != base && !strings.HasPrefix(resolved, base+string(os.PathSeparator)) {
+		return "", fmt.Errorf("symlink escapes base %q", rel)
 	}
-	return nil
+	return resolved, nil
 }

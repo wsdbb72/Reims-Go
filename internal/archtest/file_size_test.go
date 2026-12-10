@@ -35,7 +35,6 @@ var oversizeGoFiles = map[string]int{
 	"internal/macos/installguide/appearance_windows.go":   1427,
 	"internal/macos/installer/hfs_image.go":               981,
 	"internal/macos/installer/provision_pkg.go":           1035,
-	"internal/macos/opencore/image.go":                    761,
 	"internal/macos/reims/compat_test.go":                 870,
 	"internal/macos/reims/reims.go":                       996,
 	"internal/macos/stambhadriver/stambha.go":             1320,
@@ -47,7 +46,6 @@ var oversizeGoFiles = map[string]int{
 	"internal/plugin/scanner.go":                          1045,
 	"internal/plugin/types.go":                            836,
 	"internal/qmp/migrate_test.go":                        1114,
-	"internal/runtime/runtime.go":                         873,
 	"pkg/pluginsdk/sdk.go":                                878,
 }
 

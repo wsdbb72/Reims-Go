@@ -2,11 +2,8 @@ package installer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -228,21 +225,14 @@ func restoreHeader(ctx context.Context, client *http.Client, rawURL string) (res
 		return restoreHeaders{}, fmt.Errorf("Apple restore metadata: HTTP %d", resp.StatusCode)
 	}
 	meta := restoreHeaders{size: max(0, resp.ContentLength)}
-	if digest := resp.Header.Get("x-amz-meta-digest-sha256"); digest != "" {
-		if decoded, err := hex.DecodeString(digest); err == nil && len(decoded) == sha256.Size {
-			meta.digest = strings.ToLower(digest)
-		}
+	if digest := resp.Header.Get("x-amz-meta-digest-sha256"); fetch.IsSHA256Hex(digest) {
+		meta.digest = strings.ToLower(digest)
 	}
 	return meta, nil
 }
 
 func verifyRestoreFile(ctx context.Context, path string, size int64, digest string) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
@@ -252,22 +242,11 @@ func verifyRestoreFile(ctx context.Context, path string, size int64, digest stri
 	if digest == "" {
 		return nil
 	}
-	h := sha256.New()
-	buf := make([]byte, 1<<20)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, err := file.Read(buf)
-		h.Write(buf[:n])
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
+	got, err := fetch.FileSHA256Ctx(ctx, path)
+	if err != nil {
+		return err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != digest {
+	if got != digest {
 		return &fetch.InvalidDownloadError{Err: errors.New("restore image SHA-256 does not match Apple's download metadata")}
 	}
 	return nil

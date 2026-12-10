@@ -21,10 +21,6 @@ type stambhaProcess struct {
 
 const stambhaProcessRecord = "stambha-process.json"
 
-func stambhaHideConsole(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-}
-
 func stambhaStartProcess(cmd *exec.Cmd, dir string) (int, error) {
 	// Use CREATE_NO_WINDOW without HideWindow (STARTF_USESHOWWINDOW/SW_HIDE) so
 	// QEMU opens no console window while reims-vgpu's first ShowWindow(SW_SHOW)

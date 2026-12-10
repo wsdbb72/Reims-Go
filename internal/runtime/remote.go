@@ -7,7 +7,6 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -35,7 +34,7 @@ const (
 	sumsAsset            = fetch.SumsAsset
 )
 
-var errRateLimited = errors.New("GitHub API rate limit reached")
+var errRateLimited = fetch.ErrGitHubRateLimited
 
 const (
 	ChannelStable = "stable"
@@ -97,16 +96,10 @@ type Remote struct {
 	SourceURL   string `json:"source_url,omitempty"`
 }
 
-type ghRelease struct {
-	TagName     string    `json:"tag_name"`
-	Name        string    `json:"name"`
-	Draft       bool      `json:"draft"`
-	Prerelease  bool      `json:"prerelease"`
-	PublishedAt string    `json:"published_at"`
-	CreatedAt   string    `json:"created_at"`
-	HTMLURL     string    `json:"html_url"`
-	Assets      []ghAsset `json:"assets"`
-}
+type (
+	ghRelease = fetch.GitHubRelease
+	ghAsset   = fetch.GitHubAsset
+)
 
 // isAlphaRelease treats either an explicit prerelease flag or an "(alpha)" /
 // "(candidate)" marker in the release title as alpha.
@@ -116,12 +109,6 @@ func isAlphaRelease(prerelease bool, name string) bool {
 	}
 	lower := strings.ToLower(name)
 	return strings.Contains(lower, "(alpha)") || strings.Contains(lower, "(candidate)")
-}
-
-type ghAsset struct {
-	Name string `json:"name"`
-	Size int64  `json:"size"`
-	URL  string `json:"browser_download_url"`
 }
 
 func (s Source) client() *http.Client {
@@ -164,25 +151,17 @@ func (s Source) ListRemote(ctx context.Context, includeAlpha bool) ([]Remote, er
 }
 
 func (s Source) listRemote(ctx context.Context, includeAlpha bool) ([]Remote, error) {
-	base := strings.TrimRight(s.APIBase, "/")
-	url := fmt.Sprintf("%s/repos/%s/releases?per_page=100", base, s.Repo)
-	var rels []ghRelease
-	for page := 0; url != "" && page < maxReleasePages; page++ {
-		batch, next, err := s.releasesPage(ctx, url)
-		if err != nil {
-			if errors.Is(err, errRateLimited) && s.webBase() != "" {
-				if fb, ferr := s.listRemoteWeb(ctx, includeAlpha); ferr == nil {
-					return fb, nil
-				}
+	rels, err := fetch.FetchGitHubReleases(ctx, s.client(), s.APIBase, s.Repo, maxReleasePages)
+	if err != nil {
+		if errors.Is(err, errRateLimited) && s.webBase() != "" {
+			if fb, ferr := s.listRemoteWeb(ctx, includeAlpha); ferr == nil {
+				return fb, nil
 			}
+		}
+		if errors.Is(err, errRateLimited) {
 			return nil, err
 		}
-		rels = append(rels, batch...)
-		// Follow only links back to the same API (never another host).
-		if !strings.HasPrefix(next, base+"/") {
-			next = ""
-		}
-		url = next
+		return nil, fmt.Errorf("list runtime releases: %w", err)
 	}
 	var out []Remote
 	for _, r := range rels {
@@ -240,32 +219,6 @@ func sortRemotesNewestFirst(out []Remote) {
 		}
 		return out[i].PublishedAt > out[j].PublishedAt
 	})
-}
-
-// releasesPage fetches one page of the releases API and returns the URL of
-// the next page from the Link header ("" on the last page).
-func (s Source) releasesPage(ctx context.Context, url string) ([]ghRelease, string, error) {
-	req, err := newRequest(ctx, url)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := s.client().Do(req)
-	if err != nil {
-		return nil, "", fmt.Errorf("list runtime releases: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, "", fmt.Errorf("%w; try again later (HTTP %d)", errRateLimited, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("list runtime releases: HTTP %d", resp.StatusCode)
-	}
-	var rels []ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
-		return nil, "", fmt.Errorf("read runtime releases: %w", err)
-	}
-	return rels, nextLink(resp.Header.Get("Link")), nil
 }
 
 type atomFeed struct {
@@ -385,26 +338,6 @@ func (s Source) fetchText(ctx context.Context, rawURL, accept string) (string, e
 		return "", err
 	}
 	return string(data), nil
-}
-
-// nextLink returns the rel="next" target of an RFC 8288 Link header.
-func nextLink(h string) string {
-	for _, part := range strings.Split(h, ",") {
-		seg := strings.Split(part, ";")
-		if len(seg) < 2 {
-			continue
-		}
-		isNext := false
-		for _, p := range seg[1:] {
-			if strings.TrimSpace(p) == `rel="next"` {
-				isNext = true
-			}
-		}
-		if isNext {
-			return strings.Trim(strings.TrimSpace(seg[0]), "<>")
-		}
-	}
-	return ""
 }
 
 // Pick finds a release by exact ID, revision-matching commit prefix, or the

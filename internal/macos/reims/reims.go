@@ -20,7 +20,6 @@ import (
 	"github.com/Nwflower/reims-go/internal/i18n"
 	"github.com/Nwflower/reims-go/internal/macos/opencore"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
-	"github.com/pelletier/go-toml/v2"
 )
 
 // Client wraps reims-ctl invocations using an isolated portable runtime.
@@ -835,19 +834,8 @@ func applyBorderlessResolutionFallback(d *VMDetail) {
 
 // ReadConfiguredResolution reads the full display resolution, including per-display values.
 func ReadConfiguredResolution(vmDir string) (raw string, found bool) {
-	if vmDir == "" {
-		return "", false
-	}
-	data, err := os.ReadFile(filepath.Join(vmDir, "vm.toml"))
-	if err != nil {
-		return "", false
-	}
-	var cfg struct {
-		Display struct {
-			Resolution *string
-		}
-	}
-	if err := toml.Unmarshal(data, &cfg); err != nil || cfg.Display.Resolution == nil {
+	cfg, err := ReadVMToml(vmDir)
+	if err != nil || cfg.Display.Resolution == nil {
 		return "", false
 	}
 	return *cfg.Display.Resolution, true
@@ -855,17 +843,8 @@ func ReadConfiguredResolution(vmDir string) (raw string, found bool) {
 
 // ReadConfiguredEnv reads a per-VM environment override from reims-ctl's extra_env table.
 func ReadConfiguredEnv(vmDir, key string) (string, bool) {
-	if vmDir == "" {
-		return "", false
-	}
-	data, err := os.ReadFile(filepath.Join(vmDir, "vm.toml"))
+	cfg, err := ReadVMToml(vmDir)
 	if err != nil {
-		return "", false
-	}
-	var cfg struct {
-		ExtraEnv map[string]string `toml:"extra_env"`
-	}
-	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return "", false
 	}
 	value, ok := cfg.ExtraEnv[key]

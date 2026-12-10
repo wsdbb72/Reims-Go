@@ -49,3 +49,14 @@ func Acquire(ctx context.Context, path string, poll time.Duration) (func(), erro
 		}
 	}
 }
+
+// AcquireTimeout calls Acquire with an upper bound of timeout applied to ctx
+// when timeout > 0.
+func AcquireTimeout(ctx context.Context, path string, timeout, poll time.Duration) (func(), error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return Acquire(ctx, path, poll)
+}

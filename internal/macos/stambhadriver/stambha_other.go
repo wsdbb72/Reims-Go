@@ -9,7 +9,6 @@ import (
 
 type stambhaProcess struct{ PID int }
 
-func stambhaHideConsole(*exec.Cmd) {}
 func stambhaStartProcess(*exec.Cmd, string) (int, error) {
 	return 0, errors.New("Stambha requires Windows x86-64")
 }

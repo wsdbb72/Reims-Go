@@ -3,9 +3,7 @@ package reims
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -104,14 +102,8 @@ func ProbeQEMUSupportsSMBIOSMemoryType(qemuPath string, env []string) bool {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, qemuPath, "-smbios", "type=17,memory_type=26", "-version")
-	host.HideConsole(cmd)
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	ok := cmd.Run() == nil
+	_, err := host.RunHidden(ctx, env, qemuPath, "-smbios", "type=17,memory_type=26", "-version")
+	ok := err == nil
 
 	smbiosProbeMu.Lock()
 	smbiosProbeCache[key] = ok

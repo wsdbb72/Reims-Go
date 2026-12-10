@@ -2,7 +2,7 @@ package version
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Nwflower/reims-go/internal/fetch"
 	"github.com/Nwflower/reims-go/internal/netproxy"
 )
 
@@ -93,37 +94,13 @@ type UpdateInfo struct {
 	PublishedAt string `json:"published_at,omitempty"`
 }
 
-type ghRelease struct {
-	TagName     string    `json:"tag_name"`
-	Name        string    `json:"name"`
-	Draft       bool      `json:"draft"`
-	Prerelease  bool      `json:"prerelease"`
-	PublishedAt string    `json:"published_at"`
-	CreatedAt   string    `json:"created_at"`
-	HTMLURL     string    `json:"html_url"`
-	Assets      []ghAsset `json:"assets"`
-}
-
-type ghAsset struct {
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	URL    string `json:"browser_download_url"`
-	Digest string `json:"digest"`
-}
+type (
+	ghRelease = fetch.GitHubRelease
+	ghAsset   = fetch.GitHubAsset
+)
 
 func parseSHA256Digest(raw string) string {
-	s := strings.TrimSpace(raw)
-	if len(s) != len("sha256:")+64 || !strings.EqualFold(s[:len("sha256:")], "sha256:") {
-		return ""
-	}
-	hexPart := strings.ToLower(s[len("sha256:"):])
-	for i := 0; i < len(hexPart); i++ {
-		c := hexPart[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return ""
-		}
-	}
-	return hexPart
+	return fetch.ParseSHA256Digest(raw)
 }
 
 func parseSemverFull(v string) (major, minor, patch int, pre string, ok bool) {
@@ -339,36 +316,12 @@ func (s Source) CheckUpdate(ctx context.Context, current, channel string) (Updat
 	if client == nil {
 		client = netproxy.NewClient()
 	}
-	url := fmt.Sprintf("%s/repos/%s/releases?per_page=100", strings.TrimRight(s.APIBase, "/"), s.Repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	rels, err := fetch.FetchGitHubReleases(ctx, client, s.APIBase, s.Repo, 1)
 	if err != nil {
-		return info, err
-	}
-	req.Header.Set("User-Agent", "reims-go")
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if req.URL.Host == "api.github.com" {
-		if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		} else if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
+		if errors.Is(err, fetch.ErrGitHubRateLimited) {
+			return info, err
 		}
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
 		return info, fmt.Errorf("check app updates: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return info, fmt.Errorf("GitHub API rate limit reached; try again later (HTTP %d)", resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return info, fmt.Errorf("check app updates: HTTP %d", resp.StatusCode)
-	}
-
-	var rels []ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
-		return info, fmt.Errorf("read app releases: %w", err)
 	}
 
 	var best *releaseCandidate

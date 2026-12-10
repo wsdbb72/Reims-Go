@@ -4,10 +4,7 @@
 package fetch
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -98,14 +95,11 @@ func ExpectedSum(ctx context.Context, client *http.Client, sumsURL, name string)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download %s: HTTP %d", SumsAsset, resp.StatusCode)
 	}
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 1<<20))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 2 && strings.TrimPrefix(fields[1], "*") == name && len(fields[0]) == 64 {
-			return strings.ToLower(fields[0]), nil
-		}
+	sum, err := ParseChecksumDoc(resp.Body, name)
+	if err != nil {
+		return "", fmt.Errorf("%s has no entry for %s", SumsAsset, name)
 	}
-	return "", fmt.Errorf("%s has no entry for %s", SumsAsset, name)
+	return sum, nil
 }
 
 // ResumeOptions configures security and streaming safeguards for a resumable download.
@@ -336,18 +330,4 @@ func copyBody(body io.Reader, cancelReq context.CancelFunc, part string, flags i
 	}
 	onProgress(done, total)
 	return nil
-}
-
-// FileSHA256 returns the lowercase hex SHA-256 of the file at path.
-func FileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }

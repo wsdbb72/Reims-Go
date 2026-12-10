@@ -10,15 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/envutil"
+	"github.com/Nwflower/reims-go/internal/executil"
 	"github.com/Nwflower/reims-go/internal/i18n"
 	"github.com/Nwflower/reims-go/internal/tray"
 	"github.com/Nwflower/reims-go/internal/version"
@@ -194,11 +194,12 @@ func probeVersion(exe string) (string, error) {
 	defer os.RemoveAll(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "--data-root="+dir, "version")
+	cmd := executil.CommandHidden(ctx, exe, "--data-root="+dir, "version")
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "REIMS_GO_LOCATION_FILE="+filepath.Join(dir, "location.json"))
+	cmd.Env = envutil.MergeEnv(os.Environ(), map[string]string{
+		"REIMS_GO_LOCATION_FILE": filepath.Join(dir, "location.json"),
+	}, "")
 	cmd.WaitDelay = time.Second
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
