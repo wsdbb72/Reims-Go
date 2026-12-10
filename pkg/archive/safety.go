@@ -277,28 +277,14 @@ func removeExistingTarget(root *os.Root, rel string) (os.FileInfo, error) {
 // out of a wider extraction staging root must call this on the moved directory
 // before publishing it.
 func VerifyContainedSymlinks(dir string) error {
-	// Clean trailing separators so POSIX Lstat inspects the directory entry
-	// itself rather than following a trailing-slash symlink.
+	// Clean trailing separators so symlink/reparse checks inspect the directory
+	// entry itself rather than following a trailing-slash symlink.
 	cleanDir := filepath.Clean(dir)
-	rootInfo, err := os.Lstat(cleanDir)
+	root, err := openVerifiedRoot(cleanDir)
 	if err != nil {
-		return fmt.Errorf("stat verification root: %w", err)
-	}
-	if rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !rootInfo.IsDir() {
-		return fmt.Errorf("verification root %s is a symlink, reparse point, or non-directory", dir)
-	}
-	root, err := os.OpenRoot(cleanDir)
-	if err != nil {
-		return fmt.Errorf("open verification root: %w", err)
+		return err
 	}
 	defer root.Close()
-	openedInfo, err := root.Stat(".")
-	if err != nil {
-		return fmt.Errorf("stat opened verification root: %w", err)
-	}
-	if !os.SameFile(rootInfo, openedInfo) {
-		return fmt.Errorf("verification root %s changed while opening", dir)
-	}
 	// Walk the opened root handle directly (root.FS()) so directory traversal
 	// never re-opens dir by path.
 	var totalExpansions int

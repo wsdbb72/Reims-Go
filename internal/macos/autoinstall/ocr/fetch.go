@@ -229,7 +229,9 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		ok, actual := VerifyFileSHA256(gotPath, wantHash)
 		if !ok {
 			if gotPath != partDest {
-				_ = os.Remove(gotPath)
+				if rmErr := os.Remove(gotPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", gotPath, rmErr))
+				}
 			}
 			if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
 				cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", attemptDir, rmErr))
@@ -245,7 +247,9 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		}
 		if pubErr != nil {
 			if gotPath != partDest {
-				_ = os.Remove(gotPath)
+				if rmErr := os.Remove(gotPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup %s: %w", gotPath, rmErr))
+				}
 			}
 			if len(cleanupErrs) > 0 {
 				return "", errors.Join(append([]error{pubErr}, cleanupErrs...)...)
@@ -256,6 +260,12 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			return "", fmt.Errorf("published %s but failed to remove temporary attempt files: %w", spec.Name, errors.Join(cleanupErrs...))
 		}
 		return finalDest, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if len(cleanupErrs) > 0 {
+			return "", errors.Join(append([]error{ctxErr}, cleanupErrs...)...)
+		}
+		return "", ctxErr
 	}
 	baseErr := fmt.Errorf("all RapidOCR mirrors failed for %s: %s", spec.Name, strings.Join(errs, "; "))
 	if len(cleanupErrs) > 0 {
@@ -336,7 +346,9 @@ func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {
 		return err
 	}
 	if backupPath != "" {
-		_ = os.Remove(backupPath)
+		if rmErr := os.Remove(backupPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return fmt.Errorf("published %s but failed to remove backup %s: %w", name, backupPath, rmErr)
+		}
 	}
 	return nil
 }

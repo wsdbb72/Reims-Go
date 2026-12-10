@@ -71,6 +71,13 @@ func TestWrapUTF16Rules(t *testing.T) {
 		t.Fatalf("narrow-column ellipsis wrap = %#v", narrow)
 	}
 
+	// Custom ellipsis starting with a surrogate pair must not overflow when maxW
+	// only fits 1 UTF-16 code unit (must step down to "" instead of bumping to 2).
+	surrogateEll := wrapUTF16("a\nb\nc", 10, WrapOptions{MaxLines: 2, Ellipsis: "😀"}, fit10)
+	if len(surrogateEll) != 2 || surrogateEll[0] != "a" || surrogateEll[1] != "" {
+		t.Fatalf("surrogate-ellipsis 1-unit wrap = %#v", surrogateEll)
+	}
+
 	// Closing punctuation pullback after a supplementary-plane emoji (UTF-16
 	// surrogate pair) must never split the surrogate pair into U+FFFD.
 	surrogate := wrapUTF16("A😀）", 30, WrapOptions{}, fit10)

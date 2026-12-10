@@ -268,12 +268,13 @@ func (c *InProcessClient) DownloadAndWait(ctx context.Context, opts ocr.Download
 		}
 		return "", fmt.Errorf("download ended with status %s", ev.Status)
 	case <-ctx.Done():
-		// Share one bounded 2-second deadline across both the cancel RPC and
-		// waiting for the host's terminal progress event so Windows .part file
-		// handles are closed without ever blocking indefinitely.
+		// Dispatch cancel asynchronously under the same 2-second deadline so a
+		// slow cancel RPC/audit write cannot delay entering the terminal-event wait.
 		cancelCtx, cancelTimeout := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancelTimeout()
-		_ = c.call(cancelCtx, "host/download.cancel", map[string]any{"id": id}, nil)
+		go func() {
+			_ = c.call(cancelCtx, "host/download.cancel", map[string]any{"id": id}, nil)
+		}()
 		select {
 		case <-ch:
 		case <-cancelCtx.Done():

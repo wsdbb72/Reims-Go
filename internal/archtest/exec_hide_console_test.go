@@ -139,7 +139,15 @@ func referencesSysProcAttr(root ast.Node, varName string) bool {
 		if !ok || sel.Sel.Name != "SysProcAttr" {
 			return true
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && id.Name == varName {
+		x := sel.X
+		for {
+			p, ok := x.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			x = p.X
+		}
+		if id, ok := x.(*ast.Ident); ok && id.Name == varName {
 			found = true
 			return false
 		}
@@ -558,6 +566,18 @@ func f() {
 	host.HideConsole(cmd)
 	p := cmd.SysProcAttr
 	p.HideWindow = false
+	_ = cmd.Run()
+}`,
+			wantIssues: true,
+		},
+		{
+			name: "parenthesized_SysProcAttr_mutation_rejected",
+			src: `package p
+import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
+func f() {
+	cmd := exec.Command("a")
+	host.HideConsole(cmd)
+	(cmd).SysProcAttr = nil
 	_ = cmd.Run()
 }`,
 			wantIssues: true,

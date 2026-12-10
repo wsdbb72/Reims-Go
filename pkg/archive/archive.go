@@ -270,54 +270,52 @@ func unregisterTrackedSymlink(symlinks []*trackedSymlink, rel string, removedInf
 
 type trackedFileIndex struct {
 	byPath  map[string]os.FileInfo
-	byLower map[string][]string
+	byLower map[string]map[string]struct{}
 }
 
 func newTrackedFileIndex() *trackedFileIndex {
 	return &trackedFileIndex{
 		byPath:  map[string]os.FileInfo{},
-		byLower: map[string][]string{},
+		byLower: map[string]map[string]struct{}{},
 	}
 }
 
 func (idx *trackedFileIndex) record(rel string, info os.FileInfo) {
 	if _, existed := idx.byPath[rel]; !existed {
 		low := strings.ToLower(rel)
-		idx.byLower[low] = append(idx.byLower[low], rel)
+		set := idx.byLower[low]
+		if set == nil {
+			set = map[string]struct{}{}
+			idx.byLower[low] = set
+		}
+		set[rel] = struct{}{}
 	}
 	idx.byPath[rel] = info
 }
 
-// unregister removes rel in O(1) and, only when removedInfo is non-nil, checks
-// same-case-fold siblings to remove aliases that actually vanished on a
-// case-insensitive volume without ever unregistering distinct case-sensitive
-// files or sibling hardlinks.
+// unregister removes rel in O(1) without scanning siblings when nothing was
+// removed on disk. Only when removedInfo is non-nil does it inspect case-folded
+// siblings to drop aliases that actually vanished on a case-insensitive volume.
 func (idx *trackedFileIndex) unregister(root *os.Root, rel string, removedInfo os.FileInfo) {
 	low := strings.ToLower(rel)
 	delete(idx.byPath, rel)
-	bucket := idx.byLower[low]
-	if len(bucket) == 0 {
+	set := idx.byLower[low]
+	if len(set) == 0 {
 		return
 	}
-	kept := bucket[:0]
-	for _, k := range bucket {
-		if k == rel {
-			continue
-		}
-		if removedInfo != nil {
+	delete(set, rel)
+	if removedInfo != nil {
+		for k := range set {
 			if prevInfo, ok := idx.byPath[k]; ok && os.SameFile(prevInfo, removedInfo) {
 				if _, err := root.Lstat(filepath.FromSlash(k)); errors.Is(err, os.ErrNotExist) {
 					delete(idx.byPath, k)
-					continue
+					delete(set, k)
 				}
 			}
 		}
-		kept = append(kept, k)
 	}
-	if len(kept) == 0 {
+	if len(set) == 0 {
 		delete(idx.byLower, low)
-	} else {
-		idx.byLower[low] = kept
 	}
 }
 

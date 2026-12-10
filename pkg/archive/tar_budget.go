@@ -190,7 +190,26 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 		c.paxBuf = c.paxBuf[:0]
 		c.state = tarStateReadPAXPayload
 		return nil
-	case tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+	case tar.TypeXGlobalHeader:
+		// Match archive/tar: TypeXGlobalHeader terminates Next() and discards any
+		// prior unconsumed local PAX size override.
+		c.hasPAXSize = false
+		c.pendingPAXSize = 0
+		if rawSize > maxPAXInspectBytes {
+			return fmt.Errorf("tar metadata header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
+		}
+		if rawSize > 0 {
+			padded, err := roundUpTarBlock(rawSize)
+			if err != nil {
+				return err
+			}
+			c.skipRem = padded
+			c.state = tarStateSkipBytes
+		} else {
+			c.state = tarStateReadHeader
+		}
+		return nil
+	case tar.TypeGNULongName, tar.TypeGNULongLink:
 		if rawSize > maxPAXInspectBytes {
 			return fmt.Errorf("tar metadata header size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
@@ -335,7 +354,12 @@ func extractPAXSizeOverride(raw []byte) (int64, bool) {
 		s = s[recLen:]
 		rec = strings.TrimSuffix(rec, "\n")
 		if strings.HasPrefix(rec, "size=") {
-			if n, err := strconv.ParseInt(rec[5:], 10, 64); err == nil && n >= 0 {
+			rawVal := rec[5:]
+			if rawVal == "" {
+				// Per PAX spec and archive/tar, an empty value deletes/clears the key.
+				val = 0
+				found = false
+			} else if n, err := strconv.ParseInt(rawVal, 10, 64); err == nil && n >= 0 {
 				val = n
 				found = true
 			}

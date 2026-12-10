@@ -168,9 +168,12 @@ func appendEllipsisWithinWidth(u16 []uint16, ellipsis string, maxW int32, fitFn 
 		return ""
 	}
 	if fitEll < len(ellU16) {
-		fitEll = avoidSurrogateSplit(ellU16, fitEll)
-		if fitEll > len(ellU16) {
-			fitEll = len(ellU16)
+		// Step strictly downward on a trailing high surrogate so we never exceed maxW.
+		if isHighSurrogate(ellU16[fitEll-1]) {
+			fitEll--
+		}
+		if fitEll <= 0 {
+			return ""
 		}
 		return string(utf16.Decode(ellU16[:fitEll]))
 	}

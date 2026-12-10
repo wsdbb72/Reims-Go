@@ -1,0 +1,69 @@
+//go:build windows
+
+package archive
+
+import (
+	"fmt"
+	"os"
+	"syscall"
+)
+
+const winFileFlagOpenReparsePoint = 0x00200000
+
+// openVerifiedRoot opens cleanDir as an *os.Root while simultaneously holding a
+// FILE_FLAG_OPEN_REPARSE_POINT handle to cleanDir and comparing kernel
+// (VolumeSerialNumber, FileIndexHigh, FileIndexLow) directly via
+// GetFileInformationByHandle—avoiding Windows os.Lstat/os.SameFile lazy path
+// re-opening and eliminating TOCTOU between reparse check and root open.
+func openVerifiedRoot(cleanDir string) (*os.Root, error) {
+	utf16Path, err := syscall.UTF16PtrFromString(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("encode verification root path: %w", err)
+	}
+	h, err := syscall.CreateFile(
+		utf16Path,
+		0,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		syscall.FILE_FLAG_BACKUP_SEMANTICS|winFileFlagOpenReparsePoint,
+		0,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("open verification root without following reparse points: %w", err)
+	}
+	defer syscall.CloseHandle(h)
+
+	var lstatInfo syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &lstatInfo); err != nil {
+		return nil, fmt.Errorf("inspect verification root handle: %w", err)
+	}
+	if lstatInfo.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		lstatInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return nil, fmt.Errorf("verification root %s is a symlink, reparse point, or non-directory", cleanDir)
+	}
+
+	root, err := os.OpenRoot(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("open verification root: %w", err)
+	}
+	dotFile, err := root.Open(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("open verification root handle: %w", err)
+	}
+	var openedInfo syscall.ByHandleFileInformation
+	infoErr := syscall.GetFileInformationByHandle(syscall.Handle(dotFile.Fd()), &openedInfo)
+	_ = dotFile.Close()
+	if infoErr != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("inspect opened verification root handle: %w", infoErr)
+	}
+	if lstatInfo.VolumeSerialNumber != openedInfo.VolumeSerialNumber ||
+		lstatInfo.FileIndexHigh != openedInfo.FileIndexHigh ||
+		lstatInfo.FileIndexLow != openedInfo.FileIndexLow {
+		_ = root.Close()
+		return nil, fmt.Errorf("verification root %s changed while opening", cleanDir)
+	}
+	return root, nil
+}
