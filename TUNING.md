@@ -43,7 +43,7 @@ E-Core 8 核（CPU 12-19）
 |---|---|---|---|---|
 | 1 | vCPU 数量 | 8 vCPU 排在 12 个 P 线程 | 8 线程缩放 **7.72×（96%）**，无线程争抢，QEMU 仍余 4 线程 → 降到 6 只会掉吞吐 | ❌ 不采纳 |
 | 2 | 线程归属 | vCPU 与 vGPU/IO 线程同掩码 | 由第 1 项可知尚有 4 线程余量，无需拆分 | ⏸ 暂不动 |
-| 3 | CPU 模型 | `Skylake-Client-noTSX-IBRS`，仅到 AVX1 | 加 AVX2/FMA/BMI/SHA-NI 后 guest 正确识别，但 CPU 基准 **±0.9%（噪声）**，SHA-NI 未被 LibreSSL 利用 | 🔙 已回滚 |
+| 3 | CPU 模型 | `Skylake-Client-noTSX-IBRS`，仅到 AVX1 | 加 AVX2/FMA/BMI/SHA-NI 后 guest 正确识别，但 CPU 基准 **±0.9%（噪声）**，SHA-NI 未被 LibreSSL 利用 | ✅ 已启用（见下方说明） |
 | 4 | 音频后端 | `dsound` | 未测（不影响主要体验） | ⏳ |
 | 5 | 磁盘格式 | 已由 qcow2 改为 raw | 启动正常；但吞吐受同盘其他软件 I/O 干扰，无法给出可靠对比 | ✅ 已切换 |
 | 6 | vGPU 日志 | `info` → `warn` | 消除每帧日志写入 | ✅ 已切换 |
@@ -88,6 +88,19 @@ rm -f /tmp/bench.bin
 
 结论：**保留该改动**（让 guest 看到真实指令集，更贴近本机，无回退、零代价），
 但不要指望它带来跑分提升；真实收益只在大量使用 AVX2 的应用（视频编码、图像处理）上体现。
+
+最终采用的值：
+
+```toml
+cpu_flags = "+ssse3,+sse4.1,+sse4.2,+popcnt,+avx,+avx2,+bmi1,+bmi2,+fma,+f16c,+aes,+xsave,+xsaveopt,+sha-ni,+movbe,+adx,+abm,+rdrand,+rdseed,check"
+```
+
+刻意**不**启用 `la57`（5 级页表）与 `pku`——这两项在 macOS 上会导致启动异常。
+末尾的 `check` 要求 QEMU 校验每个标志在宿主 CPU 上真实存在，任何拼错或不支持的标志
+会让虚拟机直接拒绝启动，属于安全的一侧。
+
+验证：本机启动 12 秒进入系统，guest 内 `machdep.cpu.leaf7_features` 报告
+`BMI1 AVX2 BMI2 RDSEED ADX SHA`。
 
 ### 实验二结论：磁盘吞吐不可用作 A/B 指标
 
