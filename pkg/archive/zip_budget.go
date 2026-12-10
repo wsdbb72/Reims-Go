@@ -64,13 +64,18 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 	dirEndAnchor := eocdPos
 
 	// Match Go stdlib archive/zip.readDirectoryEnd ZIP64 activation across
-	// Go 1.26.0 (which included cdSize == 0xffff) and Go 1.27+ (totalEntries/cdSize/cdOff).
-	needZip64 := totalEntries16 == 0xffff || cdSize32 == 0xffffffff || cdOff32 == 0xffffffff
-	go126Zip64Quirk := !needZip64 && cdSize32 == 0xffff
+	// Go 1.26.0 (cdSize == 0xffff) and Go 1.27+ (cdSize == 0xffffffff). When
+	// the two versions agree on ZIP64, check ZIP64; when they disagree, check
+	// BOTH the regular directory and the ZIP64 directory.
+	go126Zip64 := totalEntries16 == 0xffff || cdSize32 == 0xffff || cdOff32 == 0xffffffff
+	go127Zip64 := totalEntries16 == 0xffff || cdSize32 == 0xffffffff || cdOff32 == 0xffffffff
+	checkZip64 := go126Zip64 || go127Zip64
+	checkRegular := !go126Zip64 || !go127Zip64
+
 	var z64Entries, z64Size, z64Off uint64
 	var z64Anchor int64
 	hasZip64 := false
-	if needZip64 || go126Zip64Quirk {
+	if checkZip64 {
 		if zip64Off, ok := findZip64EOCD(r, eocdPos, size); ok {
 			var z64 [zip64EOCDMinLen]byte
 			if _, err := r.ReadAt(z64[:], zip64Off); err == nil &&
@@ -88,14 +93,8 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 			}
 		}
 	}
-	if needZip64 && hasZip64 {
-		dirEndAnchor = z64Anchor
-		totalEntries = z64Entries
-		cdSize = z64Size
-		cdOff = z64Off
-		needZip64 = false
-	}
-	if needZip64 {
+	if !hasZip64 {
+		checkRegular = true
 		if totalEntries16 == 0xffff && uint64(maxEntries) < 0xffff {
 			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
 		}
@@ -104,36 +103,33 @@ func checkZipCentralDirBudget(r io.ReaderAt, size int64, maxEntries int) error {
 		}
 	}
 
-	if totalEntries > uint64(maxEntries) {
-		return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
-	}
-	if cdSize > maxCDBytes {
-		return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", cdSize, maxCDBytes)
-	}
-	if go126Zip64Quirk && hasZip64 {
-		if z64Entries > uint64(maxEntries) {
-			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
-		}
-		if z64Size > maxCDBytes {
-			return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", z64Size, maxCDBytes)
-		}
-	}
-
-	// Walk actual PK\x01\x02 Central Directory headers from every start offset
-	// Go's archive/zip.NewReader could select (without clamping by self-reported cdSize).
 	seenStart := map[int64]bool{}
 	addCandidate := func(off int64) {
 		if off >= 0 && off < size {
 			seenStart[off] = true
 		}
 	}
-	if cdSize <= uint64(dirEndAnchor) {
-		addCandidate(dirEndAnchor - int64(cdSize))
+	if checkRegular {
+		if totalEntries > uint64(maxEntries) {
+			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
+		}
+		if cdSize > maxCDBytes {
+			return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", cdSize, maxCDBytes)
+		}
+		if cdSize <= uint64(dirEndAnchor) {
+			addCandidate(dirEndAnchor - int64(cdSize))
+		}
+		if cdOff < uint64(size) {
+			addCandidate(int64(cdOff))
+		}
 	}
-	if cdOff < uint64(size) {
-		addCandidate(int64(cdOff))
-	}
-	if go126Zip64Quirk && hasZip64 {
+	if hasZip64 {
+		if z64Entries > uint64(maxEntries) {
+			return fmt.Errorf("zip archive exceeds maximum entry count (%d)", maxEntries)
+		}
+		if z64Size > maxCDBytes {
+			return fmt.Errorf("zip central directory exceeds safe size budget (%d > %d bytes)", z64Size, maxCDBytes)
+		}
 		if z64Size <= uint64(z64Anchor) {
 			addCandidate(z64Anchor - int64(z64Size))
 		}

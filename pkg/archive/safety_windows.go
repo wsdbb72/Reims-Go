@@ -12,16 +12,20 @@ import (
 
 const winFileFlagOpenReparsePoint = 0x00200000
 
-// winExtendedPath applies Windows extended-length path prefixing (\\?\ or
-// \\?\UNC\) for long paths so CreateFileW does not fail past MAX_PATH on
-// Windows builds without LongPathsEnabled, matching Go's os.fixLongPath.
+// winExtendedPath resolves path to an absolute path first (so short relative
+// paths inside long working directories are handled too) and applies Windows
+// extended-length prefixing (\\?\ or \\?\UNC\) when the resolved path reaches
+// the MAX_PATH threshold, matching Go's os.fixLongPath.
 func winExtendedPath(path string) (string, error) {
-	if len(path) < 248 || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
 		return path, nil
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
+	}
+	if len(abs) < 248 {
+		return abs, nil
 	}
 	if strings.HasPrefix(abs, `\\`) {
 		return `\\?\UNC\` + strings.TrimPrefix(abs, `\\`), nil

@@ -111,9 +111,16 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 					c.hasPAXPath = true
 				}
 			} else {
-				longName := strings.TrimRight(string(c.metaBuf), "\x00")
-				c.pendingGNUDirSlash = strings.HasSuffix(longName, "/")
-				c.hasGNULongName = true
+				// Match archive/tar parseString (truncate at first NUL) and
+				// reader.go (only non-empty GNU long name overrides hdr.Name).
+				b := c.metaBuf
+				if i := bytes.IndexByte(b, 0); i >= 0 {
+					b = b[:i]
+				}
+				if len(b) > 0 {
+					c.pendingGNUDirSlash = b[len(b)-1] == '/'
+					c.hasGNULongName = true
+				}
 			}
 			c.metaBuf = nil
 			if c.metaPadRem > 0 {
@@ -236,8 +243,7 @@ func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
 			return fmt.Errorf("tar GNU long name size %d exceeds %d byte limit", rawSize, maxPAXInspectBytes)
 		}
 		if rawSize == 0 {
-			c.hasGNULongName = true
-			c.pendingGNUDirSlash = false
+			// Empty GNU long name does not override hdr.Name in archive/tar.
 			c.state = tarStateReadHeader
 			return nil
 		}
@@ -327,12 +333,14 @@ func (c *tarPhysicalHeaderCounter) clearPendingMeta() {
 	c.pendingGNUDirSlash = false
 }
 
+// effectiveNameEndsWithSlash matches archive/tar precedence: PAX is merged
+// first, then any non-empty GNU long name overrides hdr.Name, else raw header.
 func (c *tarPhysicalHeaderCounter) effectiveNameEndsWithSlash() bool {
-	if c.hasPAXPath {
-		return c.pendingPAXDirSlash
-	}
 	if c.hasGNULongName {
 		return c.pendingGNUDirSlash
+	}
+	if c.hasPAXPath {
+		return c.pendingPAXDirSlash
 	}
 	rawName := c.hdrBuf[0:100]
 	if i := bytes.IndexByte(rawName, 0); i >= 0 {
