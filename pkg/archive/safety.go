@@ -95,7 +95,7 @@ func mkdirAllNoSymlink(root *os.Root, dirRel, entryName string) error {
 			return err
 		}
 		if err := root.Mkdir(native, 0o755); err != nil {
-			if info2, err2 := root.Lstat(native); err2 == nil && info2.IsDir() && info2.Mode()&os.ModeSymlink == 0 {
+			if info2, err2 := root.Lstat(native); err2 == nil && info2.IsDir() && info2.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
 				continue
 			}
 			return err
@@ -277,6 +277,13 @@ func removeExistingTarget(root *os.Root, rel string) (os.FileInfo, error) {
 // out of a wider extraction staging root must call this on the moved directory
 // before publishing it.
 func VerifyContainedSymlinks(dir string) error {
+	rootInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat verification root: %w", err)
+	}
+	if rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !rootInfo.IsDir() {
+		return fmt.Errorf("verification root %s is a symlink, reparse point, or non-directory", dir)
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return fmt.Errorf("open verification root: %w", err)

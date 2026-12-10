@@ -2,39 +2,47 @@ package archive
 
 import (
 	"archive/tar"
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 )
 
-const tarBlockSize = 512
+const (
+	tarBlockSize       = 512
+	maxPAXInspectBytes = 64 << 10
+)
 
 type tarHeaderState int
 
 const (
-	tarStatePayload tarHeaderState = iota
-	tarStateSkipPad
-	tarStateReadHeader
-	tarStateSkipMetaPayload
+	tarStateReadHeader tarHeaderState = iota
+	tarStateReadPAXPayload
+	tarStateSkipBytes
+	tarStateReadGNUSparseExt
 )
 
-// tarPhysicalHeaderCounter wraps a tar stream reader to count every physical
-// 512-byte tar header block—including PAX extended headers (x/g) and GNU long
-// name/link headers (L/K) that archive/tar.Reader consumes internally inside
-// Next()—enforcing MaxEntries before unbounded metadata headers can be parsed.
+// tarPhysicalHeaderCounter continuously parses the physical 512-byte tar block
+// framing of the underlying stream—counting every physical header including PAX
+// (x/g) and GNU long name/link (L/K) metadata headers—without expanding logical
+// sparse holes or requiring callers to drain skipped entries.
 type tarPhysicalHeaderCounter struct {
 	r          io.Reader
 	maxEntries int
 	count      int
 	exceeded   bool
 
-	state     tarHeaderState
-	totalRead int64
-	skipRem   int64
-	hdrBuf    [tarBlockSize]byte
-	hdrFill   int
+	state          tarHeaderState
+	hdrBuf         [tarBlockSize]byte
+	hdrFill        int
+	skipRem        int64
+	paxSize        int64
+	paxBuf         []byte
+	paxPadRem      int64
+	pendingPAXSize int64
+	hasPAXSize     bool
+	pendingPhys    int64
 }
 
 func newTarPhysicalHeaderCounter(r io.Reader, maxEntries int) *tarPhysicalHeaderCounter {
@@ -45,24 +53,9 @@ func newTarPhysicalHeaderCounter(r io.Reader, maxEntries int) *tarPhysicalHeader
 	}
 }
 
-// armNextHeader prepares the counter before the next tar.Reader.Next() call,
-// skipping any 512-byte alignment padding remaining from the previous entry.
-func (c *tarPhysicalHeaderCounter) armNextHeader() {
-	rem := c.totalRead % tarBlockSize
-	if rem != 0 {
-		c.skipRem = tarBlockSize - rem
-		c.state = tarStateSkipPad
-	} else {
-		c.skipRem = 0
-		c.state = tarStateReadHeader
-	}
-	c.hdrFill = 0
-}
-
 func (c *tarPhysicalHeaderCounter) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
-		c.totalRead += int64(n)
 		if ferr := c.inspect(p[:n]); ferr != nil {
 			return 0, ferr
 		}
@@ -73,9 +66,7 @@ func (c *tarPhysicalHeaderCounter) Read(p []byte) (int, error) {
 func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 	for len(data) > 0 {
 		switch c.state {
-		case tarStatePayload:
-			return nil
-		case tarStateSkipPad, tarStateSkipMetaPayload:
+		case tarStateSkipBytes:
 			take := int64(len(data))
 			if take > c.skipRem {
 				take = c.skipRem
@@ -85,6 +76,67 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 			if c.skipRem == 0 {
 				c.state = tarStateReadHeader
 				c.hdrFill = 0
+			}
+		case tarStateReadPAXPayload:
+			remData := c.paxSize - int64(len(c.paxBuf))
+			if remData > 0 {
+				take := int64(len(data))
+				if take > remData {
+					take = remData
+				}
+				if int64(len(c.paxBuf))+take <= maxPAXInspectBytes {
+					c.paxBuf = append(c.paxBuf, data[:take]...)
+				} else {
+					// PAX record larger than inspection cap; skip remaining bytes.
+					c.skipRem = (remData - take) + c.paxPadRem
+					data = data[take:]
+					c.paxBuf = nil
+					if c.skipRem > 0 {
+						c.state = tarStateSkipBytes
+					} else {
+						c.state = tarStateReadHeader
+					}
+					continue
+				}
+				data = data[take:]
+				if int64(len(c.paxBuf)) < c.paxSize {
+					continue
+				}
+			}
+			if sz, ok := extractPAXSizeOverride(c.paxBuf); ok {
+				c.pendingPAXSize = sz
+				c.hasPAXSize = true
+			}
+			c.paxBuf = nil
+			if c.paxPadRem > 0 {
+				c.skipRem = c.paxPadRem
+				c.state = tarStateSkipBytes
+			} else {
+				c.state = tarStateReadHeader
+				c.hdrFill = 0
+			}
+		case tarStateReadGNUSparseExt:
+			need := tarBlockSize - c.hdrFill
+			take := len(data)
+			if take > need {
+				take = need
+			}
+			copy(c.hdrBuf[c.hdrFill:], data[:take])
+			c.hdrFill += take
+			data = data[take:]
+			if c.hdrFill < tarBlockSize {
+				continue
+			}
+			c.hdrFill = 0
+			// Byte 504 is the GNU sparse isextended flag.
+			if c.hdrBuf[504] != 0 {
+				continue
+			}
+			if c.pendingPhys > 0 {
+				c.skipRem = roundUpTarBlock(c.pendingPhys)
+				c.state = tarStateSkipBytes
+			} else {
+				c.state = tarStateReadHeader
 			}
 		case tarStateReadHeader:
 			need := tarBlockSize - c.hdrFill
@@ -100,7 +152,6 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 			}
 			c.hdrFill = 0
 			if isAllZeroBlock(c.hdrBuf[:]) {
-				// Tar EOF zero block; stay in header state for the second zero block.
 				continue
 			}
 			c.count++
@@ -108,23 +159,89 @@ func (c *tarPhysicalHeaderCounter) inspect(data []byte) error {
 				c.exceeded = true
 				return fmt.Errorf("tar archive exceeds maximum entry count (%d)", c.maxEntries)
 			}
-			tf := c.hdrBuf[156]
-			switch tf {
-			case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
-				metaSize := parseTarHeaderSize(c.hdrBuf[124:136])
-				if metaSize > 0 {
-					c.skipRem = ((metaSize + tarBlockSize - 1) / tarBlockSize) * tarBlockSize
-					c.state = tarStateSkipMetaPayload
-				} else {
-					c.state = tarStateReadHeader
-				}
-			default:
-				c.state = tarStatePayload
-				return nil
+			if err := c.advanceAfterHeader(); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (c *tarPhysicalHeaderCounter) advanceAfterHeader() error {
+	tf := c.hdrBuf[156]
+	rawSize, err := parseTarHeaderSize(c.hdrBuf[124:136])
+	if err != nil {
+		return err
+	}
+	switch tf {
+	case tar.TypeXHeader:
+		if rawSize == 0 {
+			c.state = tarStateReadHeader
+			return nil
+		}
+		c.paxSize = rawSize
+		c.paxPadRem = roundUpTarBlock(rawSize) - rawSize
+		c.paxBuf = c.paxBuf[:0]
+		c.state = tarStateReadPAXPayload
+		return nil
+	case tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+		if rawSize > 0 {
+			c.skipRem = roundUpTarBlock(rawSize)
+			c.state = tarStateSkipBytes
+		} else {
+			c.state = tarStateReadHeader
+		}
+		return nil
+	case tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+		c.hasPAXSize = false
+		c.pendingPAXSize = 0
+		c.state = tarStateReadHeader
+		return nil
+	case tar.TypeGNUSparse:
+		phys := rawSize
+		if c.hasPAXSize {
+			phys = c.pendingPAXSize
+		}
+		c.hasPAXSize = false
+		c.pendingPAXSize = 0
+		if c.hdrBuf[482] != 0 {
+			c.pendingPhys = phys
+			c.state = tarStateReadGNUSparseExt
+			return nil
+		}
+		if phys > 0 {
+			c.skipRem = roundUpTarBlock(phys)
+			c.state = tarStateSkipBytes
+		} else {
+			c.state = tarStateReadHeader
+		}
+		return nil
+	default:
+		phys := rawSize
+		if c.hasPAXSize {
+			phys = c.pendingPAXSize
+		}
+		c.hasPAXSize = false
+		c.pendingPAXSize = 0
+		if phys > 0 {
+			c.skipRem = roundUpTarBlock(phys)
+			c.state = tarStateSkipBytes
+		} else {
+			c.state = tarStateReadHeader
+		}
+		return nil
+	}
+}
+
+func roundUpTarBlock(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	rem := n % tarBlockSize
+	if rem == 0 {
+		return n
+	}
+	return n + (tarBlockSize - rem)
 }
 
 func isAllZeroBlock(b []byte) bool {
@@ -136,28 +253,63 @@ func isAllZeroBlock(b []byte) bool {
 	return true
 }
 
-func parseTarHeaderSize(field []byte) int64 {
+// parseTarHeaderSize matches archive/tar's numeric parsing (combined space/NUL
+// cutset and GNU base-256 encoding) so physical framing stays in lockstep with
+// archive/tar.Reader.
+func parseTarHeaderSize(field []byte) (int64, error) {
 	if len(field) == 0 {
-		return 0
+		return 0, nil
 	}
-	// GNU base-256 binary encoding (high bit set on first byte).
 	if field[0]&0x80 != 0 {
+		if field[0] == 0xff {
+			return 0, errors.New("negative tar base-256 size")
+		}
 		var val uint64
 		for i := 1; i < len(field); i++ {
+			if val > (1<<55)-1 {
+				return 0, errors.New("tar base-256 size overflow")
+			}
 			val = (val << 8) | uint64(field[i])
 		}
-		if val > 1<<62 {
-			return 0
-		}
-		return int64(val)
+		return int64(val), nil
 	}
-	s := strings.TrimSpace(string(bytes.Trim(field, "\x00")))
+	s := strings.Trim(string(field), " \x00")
 	if s == "" {
-		return 0
+		return 0, nil
 	}
 	v, err := strconv.ParseInt(s, 8, 64)
 	if err != nil || v < 0 {
-		return 0
+		return 0, fmt.Errorf("invalid tar header size %q", s)
 	}
-	return v
+	return v, nil
+}
+
+// extractPAXSizeOverride scans a PAX extended header body ("<len> <k>=<v>\n")
+// for a "size=" override record.
+func extractPAXSizeOverride(raw []byte) (int64, bool) {
+	s := string(raw)
+	var (
+		found bool
+		val   int64
+	)
+	for len(s) > 0 {
+		sp := strings.IndexByte(s, ' ')
+		if sp <= 0 {
+			break
+		}
+		recLen, err := strconv.Atoi(s[:sp])
+		if err != nil || recLen <= sp+1 || recLen > len(s) {
+			break
+		}
+		rec := s[sp+1 : recLen]
+		s = s[recLen:]
+		rec = strings.TrimSuffix(rec, "\n")
+		if strings.HasPrefix(rec, "size=") {
+			if n, err := strconv.ParseInt(rec[5:], 10, 64); err == nil && n >= 0 {
+				val = n
+				found = true
+			}
+		}
+	}
+	return val, found
 }

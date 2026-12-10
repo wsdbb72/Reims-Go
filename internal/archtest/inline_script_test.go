@@ -19,6 +19,7 @@ type stringConstScope struct {
 	raw      map[string]ast.Expr
 	resolved map[string]string
 	failed   map[string]bool
+	shadowed map[string]bool
 }
 
 func newStringConstScope(parent *stringConstScope) *stringConstScope {
@@ -27,10 +28,34 @@ func newStringConstScope(parent *stringConstScope) *stringConstScope {
 		raw:      map[string]ast.Expr{},
 		resolved: map[string]string{},
 		failed:   map[string]bool{},
+		shadowed: map[string]bool{},
 	}
 }
 
-func (s *stringConstScope) addConstDecl(gd *ast.GenDecl) {
+func (s *stringConstScope) shadow(name string) {
+	if name == "" || name == "_" {
+		return
+	}
+	s.shadowed[name] = true
+	delete(s.raw, name)
+	delete(s.resolved, name)
+	delete(s.failed, name)
+}
+
+func (s *stringConstScope) shadowFieldList(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, f := range fl.List {
+		for _, n := range f.Names {
+			s.shadow(n.Name)
+		}
+	}
+}
+
+// addPackageConstDecl registers package-level const specs where forward
+// references within the same package are legal in Go.
+func (s *stringConstScope) addPackageConstDecl(gd *ast.GenDecl) {
 	if gd == nil || gd.Tok != token.CONST {
 		return
 	}
@@ -53,16 +78,77 @@ func (s *stringConstScope) addConstDecl(gd *ast.GenDecl) {
 			s.raw[name.Name] = vals[i]
 			delete(s.resolved, name.Name)
 			delete(s.failed, name.Name)
+			delete(s.shadowed, name.Name)
+		}
+	}
+}
+
+// addLocalConstDecl evaluates each local const ValueSpec RHS in the current
+// scope BEFORE binding its LHS names (matching Go's scoping rule so
+// `const x = x + "b"` resolves outer `x` instead of falsely self-looping).
+func (s *stringConstScope) addLocalConstDecl(gd *ast.GenDecl) {
+	if gd == nil || gd.Tok != token.CONST {
+		return
+	}
+	var prevValues []ast.Expr
+	for _, sp := range gd.Specs {
+		vs, ok := sp.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		vals := vs.Values
+		if len(vals) > 0 {
+			prevValues = vals
+		} else {
+			vals = prevValues
+		}
+		evaluated := make([]struct {
+			name string
+			val  string
+			ok   bool
+		}, 0, len(vs.Names))
+		for i, name := range vs.Names {
+			if name.Name == "_" {
+				continue
+			}
+			if i >= len(vals) {
+				evaluated = append(evaluated, struct {
+					name string
+					val  string
+					ok   bool
+				}{name: name.Name})
+				continue
+			}
+			v, ok := evalScopedConstString(vals[i], s, map[string]bool{})
+			evaluated = append(evaluated, struct {
+				name string
+				val  string
+				ok   bool
+			}{name: name.Name, val: v, ok: ok})
+		}
+		for _, item := range evaluated {
+			if item.ok {
+				s.resolved[item.name] = item.val
+				delete(s.raw, item.name)
+				delete(s.failed, item.name)
+				delete(s.shadowed, item.name)
+			} else {
+				// Non-string local const still shadows any outer string const.
+				s.shadow(item.name)
+			}
 		}
 	}
 }
 
 func (s *stringConstScope) lookupOwner(name string) *stringConstScope {
 	for cur := s; cur != nil; cur = cur.parent {
-		if _, ok := cur.raw[name]; ok {
-			return cur
+		if cur.shadowed[name] {
+			return nil
 		}
 		if _, ok := cur.resolved[name]; ok {
+			return cur
+		}
+		if _, ok := cur.raw[name]; ok {
 			return cur
 		}
 	}
@@ -142,15 +228,55 @@ func collectPackageStringConstScopes(all []source) map[string]*stringConstScope 
 		}
 		for _, decl := range s.file.Decls {
 			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.CONST {
-				sc.addConstDecl(gd)
+				sc.addPackageConstDecl(gd)
 			}
 		}
 	}
 	return scopes
 }
 
+// isShellSetDirective matches real POSIX shell `set` strict-mode directives
+// with exact option boundaries (e.g., `set -e`, `set -eu`, `set -euo pipefail`,
+// `set -o errexit`), rejecting non-directives such as `set -example`.
 func isShellSetDirective(line string) bool {
-	return strings.HasPrefix(line, "set -e") || strings.HasPrefix(line, "set -u") || strings.HasPrefix(line, "set -o ")
+	fields := strings.Fields(line)
+	if len(fields) < 2 || fields[0] != "set" {
+		return false
+	}
+	flag := fields[1]
+	if flag == "-o" {
+		return len(fields) >= 3
+	}
+	if !strings.HasPrefix(flag, "-") || len(flag) < 2 {
+		return false
+	}
+	hasStrict := false
+	for _, ch := range flag[1:] {
+		switch ch {
+		case 'e', 'u':
+			hasStrict = true
+		case 'x', 'f', 'a', 'b', 'C', 'h', 'm', 'n', 'v', 'o':
+		default:
+			return false
+		}
+	}
+	return hasStrict
+}
+
+func isShellControlLine(line string) bool {
+	if strings.HasPrefix(line, "if [") || strings.HasPrefix(line, "if [[") {
+		return true
+	}
+	if strings.HasPrefix(line, "for ") && (strings.Contains(line, " in ") || strings.HasSuffix(line, "; do") || strings.Contains(line, "; do ")) {
+		return true
+	}
+	if strings.HasPrefix(line, "while ") && (strings.Contains(line, "; do") || strings.HasPrefix(line, "while [") || strings.HasPrefix(line, "while read ")) {
+		return true
+	}
+	if strings.HasPrefix(line, "case ") && (strings.HasSuffix(line, " in") || strings.Contains(line, " in ")) {
+		return true
+	}
+	return false
 }
 
 func looksLikeInlineScript(body string) bool {
@@ -189,7 +315,7 @@ func looksLikeInlineScript(body string) bool {
 		if strings.HasSuffix(line, "() {") || strings.HasSuffix(line, "() (") {
 			hasShellFn = true
 		}
-		if strings.HasPrefix(line, "if [") || strings.HasPrefix(line, "for ") || strings.HasPrefix(line, "while ") || strings.HasPrefix(line, "case ") {
+		if isShellControlLine(line) {
 			hasShellCtrl = true
 		}
 	}
@@ -214,74 +340,79 @@ func looksLikeInlineScript(body string) bool {
 	return score >= 2
 }
 
-func analyzeFileInlineScripts(fset *token.FileSet, relPath string, file *ast.File, pkgScope *stringConstScope) []string {
-	var issues []string
-	reportedPos := map[token.Pos]bool{}
-
-	checkExpr := func(expr ast.Expr, scope *stringConstScope) {
-		if expr == nil {
-			return
+func checkInlineScriptExpr(fset *token.FileSet, relPath string, expr ast.Expr, scope *stringConstScope, issues *[]string, reportedPos map[token.Pos]bool) {
+	if expr == nil {
+		return
+	}
+	visited := map[ast.Node]bool{}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if n == nil || visited[n] {
+			return false
 		}
-		visited := map[ast.Node]bool{}
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if n == nil || visited[n] {
-				return false
+		if lit, ok := n.(*ast.FuncLit); ok {
+			litSc := newStringConstScope(scope)
+			litSc.shadowFieldList(lit.Type.Params)
+			litSc.shadowFieldList(lit.Type.Results)
+			walkBlockInlineScripts(fset, relPath, lit.Body, litSc, issues, reportedPos)
+			return false
+		}
+		switch e := n.(type) {
+		case *ast.BinaryExpr:
+			if e.Op != token.ADD {
+				return true
 			}
-			if lit, ok := n.(*ast.FuncLit); ok {
-				// Walk function literals with their own lexical const scope.
-				walkBlockInlineScripts(fset, relPath, lit.Body, newStringConstScope(scope), &issues, reportedPos)
-				return false
-			}
-			switch e := n.(type) {
-			case *ast.BinaryExpr:
-				if e.Op != token.ADD {
-					return true
-				}
-				if body, ok := evalScopedConstString(e, scope, map[string]bool{}); ok {
-					ast.Inspect(e, func(sub ast.Node) bool {
-						if sub != nil {
-							visited[sub] = true
-						}
-						return true
-					})
-					lines := strings.Count(body, "\n") + 1
-					if lines > maxInlineScriptLines && looksLikeInlineScript(body) && !reportedPos[e.Pos()] {
-						reportedPos[e.Pos()] = true
-						pos := fset.Position(e.Pos())
-						issues = append(issues, fmt.Sprintf("%s:%d: inline script string expression has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
+			if body, ok := evalScopedConstString(e, scope, map[string]bool{}); ok {
+				ast.Inspect(e, func(sub ast.Node) bool {
+					if sub != nil {
+						visited[sub] = true
 					}
-					return false
-				}
-			case *ast.BasicLit:
-				if e.Kind != token.STRING {
 					return true
-				}
-				body, err := strconv.Unquote(e.Value)
-				if err != nil {
-					return true
-				}
+				})
 				lines := strings.Count(body, "\n") + 1
 				if lines > maxInlineScriptLines && looksLikeInlineScript(body) && !reportedPos[e.Pos()] {
 					reportedPos[e.Pos()] = true
 					pos := fset.Position(e.Pos())
-					issues = append(issues, fmt.Sprintf("%s:%d: inline script string literal has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
+					*issues = append(*issues, fmt.Sprintf("%s:%d: inline script string expression has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
 				}
+				return false
 			}
-			return true
-		})
-	}
+		case *ast.BasicLit:
+			if e.Kind != token.STRING {
+				return true
+			}
+			body, err := strconv.Unquote(e.Value)
+			if err != nil {
+				return true
+			}
+			lines := strings.Count(body, "\n") + 1
+			if lines > maxInlineScriptLines && looksLikeInlineScript(body) && !reportedPos[e.Pos()] {
+				reportedPos[e.Pos()] = true
+				pos := fset.Position(e.Pos())
+				*issues = append(*issues, fmt.Sprintf("%s:%d: inline script string literal has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
+			}
+		}
+		return true
+	})
+}
 
+func analyzeFileInlineScripts(fset *token.FileSet, relPath string, file *ast.File, pkgScope *stringConstScope) []string {
+	var issues []string
+	reportedPos := map[token.Pos]bool{}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Body != nil {
-				walkBlockInlineScripts(fset, relPath, d.Body, newStringConstScope(pkgScope), &issues, reportedPos)
+				fnSc := newStringConstScope(pkgScope)
+				fnSc.shadowFieldList(d.Recv)
+				fnSc.shadowFieldList(d.Type.Params)
+				fnSc.shadowFieldList(d.Type.Results)
+				walkBlockInlineScripts(fset, relPath, d.Body, fnSc, &issues, reportedPos)
 			}
 		case *ast.GenDecl:
 			for _, sp := range d.Specs {
 				if vs, ok := sp.(*ast.ValueSpec); ok {
 					for _, val := range vs.Values {
-						checkExpr(val, pkgScope)
+						checkInlineScriptExpr(fset, relPath, val, pkgScope, &issues, reportedPos)
 					}
 				}
 			}
@@ -295,58 +426,6 @@ func walkBlockInlineScripts(fset *token.FileSet, relPath string, block *ast.Bloc
 		return
 	}
 	var walkStmt func(stmt ast.Stmt, sc *stringConstScope)
-	checkExpr := func(expr ast.Expr, sc *stringConstScope) {
-		if expr == nil {
-			return
-		}
-		visited := map[ast.Node]bool{}
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if n == nil || visited[n] {
-				return false
-			}
-			if lit, ok := n.(*ast.FuncLit); ok {
-				walkBlockInlineScripts(fset, relPath, lit.Body, newStringConstScope(sc), issues, reportedPos)
-				return false
-			}
-			switch e := n.(type) {
-			case *ast.BinaryExpr:
-				if e.Op != token.ADD {
-					return true
-				}
-				if body, ok := evalScopedConstString(e, sc, map[string]bool{}); ok {
-					ast.Inspect(e, func(sub ast.Node) bool {
-						if sub != nil {
-							visited[sub] = true
-						}
-						return true
-					})
-					lines := strings.Count(body, "\n") + 1
-					if lines > maxInlineScriptLines && looksLikeInlineScript(body) && !reportedPos[e.Pos()] {
-						reportedPos[e.Pos()] = true
-						pos := fset.Position(e.Pos())
-						*issues = append(*issues, fmt.Sprintf("%s:%d: inline script string expression has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
-					}
-					return false
-				}
-			case *ast.BasicLit:
-				if e.Kind != token.STRING {
-					return true
-				}
-				body, err := strconv.Unquote(e.Value)
-				if err != nil {
-					return true
-				}
-				lines := strings.Count(body, "\n") + 1
-				if lines > maxInlineScriptLines && looksLikeInlineScript(body) && !reportedPos[e.Pos()] {
-					reportedPos[e.Pos()] = true
-					pos := fset.Position(e.Pos())
-					*issues = append(*issues, fmt.Sprintf("%s:%d: inline script string literal has %d lines (> %d); move it to a standalone file loaded via //go:embed", relPath, pos.Line, lines, maxInlineScriptLines))
-				}
-			}
-			return true
-		})
-	}
-
 	walkStmt = func(stmt ast.Stmt, sc *stringConstScope) {
 		if stmt == nil {
 			return
@@ -355,12 +434,24 @@ func walkBlockInlineScripts(fset *token.FileSet, relPath string, block *ast.Bloc
 		case *ast.DeclStmt:
 			if gd, ok := st.Decl.(*ast.GenDecl); ok {
 				if gd.Tok == token.CONST {
-					sc.addConstDecl(gd)
-				}
-				for _, sp := range gd.Specs {
-					if vs, ok := sp.(*ast.ValueSpec); ok {
-						for _, val := range vs.Values {
-							checkExpr(val, sc)
+					// Check initializers in current scope BEFORE adding local const names.
+					for _, sp := range gd.Specs {
+						if vs, ok := sp.(*ast.ValueSpec); ok {
+							for _, val := range vs.Values {
+								checkInlineScriptExpr(fset, relPath, val, sc, issues, reportedPos)
+							}
+						}
+					}
+					sc.addLocalConstDecl(gd)
+				} else {
+					for _, sp := range gd.Specs {
+						if vs, ok := sp.(*ast.ValueSpec); ok {
+							for _, val := range vs.Values {
+								checkInlineScriptExpr(fset, relPath, val, sc, issues, reportedPos)
+							}
+							for _, name := range vs.Names {
+								sc.shadow(name.Name)
+							}
 						}
 					}
 				}
@@ -370,45 +461,64 @@ func walkBlockInlineScripts(fset *token.FileSet, relPath string, block *ast.Bloc
 		case *ast.BlockStmt:
 			walkBlockInlineScripts(fset, relPath, st, newStringConstScope(sc), issues, reportedPos)
 		case *ast.AssignStmt:
+			for _, lhs := range st.Lhs {
+				checkInlineScriptExpr(fset, relPath, lhs, sc, issues, reportedPos)
+			}
 			for _, rhs := range st.Rhs {
-				checkExpr(rhs, sc)
+				checkInlineScriptExpr(fset, relPath, rhs, sc, issues, reportedPos)
+			}
+			if st.Tok == token.DEFINE {
+				for _, lhs := range st.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok {
+						sc.shadow(id.Name)
+					}
+				}
 			}
 		case *ast.ExprStmt:
-			checkExpr(st.X, sc)
+			checkInlineScriptExpr(fset, relPath, st.X, sc, issues, reportedPos)
 		case *ast.ReturnStmt:
 			for _, res := range st.Results {
-				checkExpr(res, sc)
+				checkInlineScriptExpr(fset, relPath, res, sc, issues, reportedPos)
 			}
 		case *ast.DeferStmt:
-			checkExpr(st.Call, sc)
+			checkInlineScriptExpr(fset, relPath, st.Call, sc, issues, reportedPos)
 		case *ast.GoStmt:
-			checkExpr(st.Call, sc)
+			checkInlineScriptExpr(fset, relPath, st.Call, sc, issues, reportedPos)
 		case *ast.SendStmt:
-			checkExpr(st.Chan, sc)
-			checkExpr(st.Value, sc)
+			checkInlineScriptExpr(fset, relPath, st.Chan, sc, issues, reportedPos)
+			checkInlineScriptExpr(fset, relPath, st.Value, sc, issues, reportedPos)
 		case *ast.IfStmt:
 			ifSc := newStringConstScope(sc)
 			walkStmt(st.Init, ifSc)
-			checkExpr(st.Cond, ifSc)
+			checkInlineScriptExpr(fset, relPath, st.Cond, ifSc, issues, reportedPos)
 			walkBlockInlineScripts(fset, relPath, st.Body, newStringConstScope(ifSc), issues, reportedPos)
 			walkStmt(st.Else, newStringConstScope(ifSc))
 		case *ast.ForStmt:
 			forSc := newStringConstScope(sc)
 			walkStmt(st.Init, forSc)
-			checkExpr(st.Cond, forSc)
+			checkInlineScriptExpr(fset, relPath, st.Cond, forSc, issues, reportedPos)
 			walkStmt(st.Post, forSc)
 			walkBlockInlineScripts(fset, relPath, st.Body, newStringConstScope(forSc), issues, reportedPos)
 		case *ast.RangeStmt:
-			checkExpr(st.X, sc)
-			walkBlockInlineScripts(fset, relPath, st.Body, newStringConstScope(sc), issues, reportedPos)
+			checkInlineScriptExpr(fset, relPath, st.X, sc, issues, reportedPos)
+			rSc := newStringConstScope(sc)
+			if st.Tok == token.DEFINE {
+				if id, ok := st.Key.(*ast.Ident); ok {
+					rSc.shadow(id.Name)
+				}
+				if id, ok := st.Value.(*ast.Ident); ok {
+					rSc.shadow(id.Name)
+				}
+			}
+			walkBlockInlineScripts(fset, relPath, st.Body, rSc, issues, reportedPos)
 		case *ast.SwitchStmt:
 			swSc := newStringConstScope(sc)
 			walkStmt(st.Init, swSc)
-			checkExpr(st.Tag, swSc)
+			checkInlineScriptExpr(fset, relPath, st.Tag, swSc, issues, reportedPos)
 			for _, cl := range st.Body.List {
 				if cc, ok := cl.(*ast.CaseClause); ok {
 					for _, e := range cc.List {
-						checkExpr(e, swSc)
+						checkInlineScriptExpr(fset, relPath, e, swSc, issues, reportedPos)
 					}
 					cSc := newStringConstScope(swSc)
 					for _, s := range cc.Body {
@@ -464,7 +574,6 @@ func TestNoLargeInlineScripts(t *testing.T) {
 		}
 	}
 
-	// Enforce the 750-line D1 stop line on standalone embedded scripts in internal/.
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
@@ -503,22 +612,37 @@ func TestInlineScriptAnalyzerEdgeCases(t *testing.T) {
 	manyEcho := strings.Repeat("echo hi\n", 45)
 	manyProse := strings.Repeat("This is a plain documentation line.\n", 45)
 
-	localConstSrc := fmt.Sprintf("package p\nfunc f() string {\n\tconst (\n\t\tp1 = %q\n\t\tp2 = %q\n\t)\n\treturn p1 + p2\n}\n", "set -eu\n"+manyEcho, manyEcho)
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "sample.go", localConstSrc, 0)
+
+	// Local const referencing same-named outer const must resolve outer value.
+	outer := newStringConstScope(nil)
+	outer.resolved["part"] = "set -eu\n" + manyEcho
+	localRebindSrc := fmt.Sprintf("package p\nfunc f() string {\n\tconst part = part + %q\n\treturn part\n}\n", manyEcho)
+	f1, err := parser.ParseFile(fset, "rebind.go", localRebindSrc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if issues := analyzeFileInlineScripts(fset, "sample.go", f, newStringConstScope(nil)); len(issues) == 0 {
-		t.Fatal("expected local const concatenation starting with set -eu to be flagged")
+	if issues := analyzeFileInlineScripts(fset, "rebind.go", f1, outer); len(issues) == 0 {
+		t.Fatal("expected local const rebinding outer const to be flagged")
 	}
 
-	proseSrc := fmt.Sprintf("package p\nvar doc = %q\n", manyProse+"set -eu\n"+manyProse)
+	// Plain prose containing mid-text `set -eu` AND English lines starting with `for ` or `case ` must NOT false-positive.
+	proseSrc := fmt.Sprintf("package p\nvar doc = %q\n", manyProse+"set -eu\nfor example, run this.\ncase study details.\n"+manyProse)
 	f2, err := parser.ParseFile(fset, "prose.go", proseSrc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if issues := analyzeFileInlineScripts(fset, "prose.go", f2, newStringConstScope(nil)); len(issues) != 0 {
-		t.Fatalf("expected plain prose mentioning set -eu mid-text not to be flagged, got: %v", issues)
+		t.Fatalf("expected plain prose not to be flagged, got: %v", issues)
+	}
+
+	// Non-directive `set -example` on first line must NOT false-positive.
+	nonDirSrc := fmt.Sprintf("package p\nvar doc = %q\n", "set -example\n"+manyProse+manyProse)
+	f3, err := parser.ParseFile(fset, "nondir.go", nonDirSrc, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issues := analyzeFileInlineScripts(fset, "nondir.go", f3, newStringConstScope(nil)); len(issues) != 0 {
+		t.Fatalf("expected `set -example` not to be flagged as shell set directive, got: %v", issues)
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"go/printer"
 	"go/token"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,8 +20,8 @@ type execAllowEntry struct {
 
 // interactiveOrDetachedExecAllowlist documents exact Windows-compiled production
 // callsites (<relpath>:<receiverQualifiedOwner>#<1-based-call-index>) together
-// with the rendered executable-argument expression (`arg0`) so duplicate keys
-// or inserted callsites that shift call indices are detected immediately.
+// with the rendered executable-argument expression (`arg0`) whose exec.Command*
+// intentionally does not use HideConsole / executil.CommandHidden.
 var interactiveOrDetachedExecAllowlist = map[string]execAllowEntry{
 	"internal/app/endpoints_flow.go:(*App).OpenVMEndpoint#1":                {arg0: "spec.exe", reason: "launches interactive external viewer/terminal for VM endpoint"},
 	"internal/app/ssh_flow.go:(*App).OpenSSHTerminal#1":                     {arg0: "spec.exe", reason: "opens interactive SSH terminal window (non-Windows/custom spec)"},
@@ -37,119 +36,13 @@ var interactiveOrDetachedExecAllowlist = map[string]execAllowEntry{
 	"internal/macos/applevz/runner.go:(*Driver).invoke#1":                   {arg0: "path", reason: "Apple Virtualization.framework helper only runs on macOS"},
 	"internal/macos/applevz/runner.go:(*Driver).launch#1":                   {arg0: "path", reason: "Apple Virtualization.framework helper only runs on macOS"},
 	"internal/macos/stambhadriver/stambha.go:(*StambhaDriver).Start#1":      {arg0: "plan.Exe", reason: "QEMU display launch uses stambhaStartProcess (CREATE_NO_WINDOW without SW_HIDE so Vulkan window shows)"},
+	"internal/macos/stambhadriver/stambha_windows.go:stambhaStartProcess#1": {arg0: "cmd.Path", reason: "in-job retry of stambhaStartProcess using CREATE_NO_WINDOW without SW_HIDE so Vulkan display window shows"},
 	"internal/plugin/broker.go:(*Broker).spawnManagedVMProcessChecked#1":    {arg0: "exePath", reason: "managed VM child process configured via sidecarproc"},
 	"internal/plugin/sidecar.go:(*SidecarSupervisor).spawnInstance#1":       {arg0: "s.opts.ExePath", reason: "sidecar child process configured via sidecarproc"},
 	"internal/selfupdate/launch_windows.go:startDetached#1":                 {arg0: "exe", reason: "launches replacement GUI executable with visible window"},
 	"pkg/drivertest/sidecar_runner.go:startSidecar#1":                       {arg0: "sc.ExePath", reason: "conformance harness launches test sidecar over stdio pipes"},
 }
 
-const winCreateNoWindowBit uint64 = 0x08000000
-
-type lexObj struct {
-	name string
-}
-
-type lexScope struct {
-	parent *lexScope
-	objs   map[string]*lexObj
-}
-
-func newLexScope(parent *lexScope) *lexScope {
-	return &lexScope{parent: parent, objs: map[string]*lexObj{}}
-}
-
-func (s *lexScope) define(name string) *lexObj {
-	if name == "" || name == "_" {
-		return nil
-	}
-	obj := &lexObj{name: name}
-	s.objs[name] = obj
-	return obj
-}
-
-func (s *lexScope) lookup(name string) *lexObj {
-	for cur := s; cur != nil; cur = cur.parent {
-		if obj, ok := cur.objs[name]; ok {
-			return obj
-		}
-	}
-	return nil
-}
-
-func (s *lexScope) defineFieldList(fl *ast.FieldList) {
-	if fl == nil {
-		return
-	}
-	for _, f := range fl.List {
-		for _, n := range f.Names {
-			s.define(n.Name)
-		}
-	}
-}
-
-func exprGuaranteedCreateNoWindow(expr ast.Expr, winAlias string, pkgConsts map[string]uint64, scope *lexScope) bool {
-	switch e := expr.(type) {
-	case *ast.ParenExpr:
-		return exprGuaranteedCreateNoWindow(e.X, winAlias, pkgConsts, scope)
-	case *ast.BasicLit:
-		if e.Kind != token.INT {
-			return false
-		}
-		v, err := strconv.ParseUint(e.Value, 0, 64)
-		return err == nil && (v&winCreateNoWindowBit) != 0
-	case *ast.SelectorExpr:
-		id, ok := e.X.(*ast.Ident)
-		return ok && winAlias != "" && scope.lookup(id.Name) == nil && id.Name == winAlias && e.Sel.Name == "CREATE_NO_WINDOW"
-	case *ast.Ident:
-		if scope.lookup(e.Name) != nil {
-			return false
-		}
-		v, ok := pkgConsts[e.Name]
-		return ok && (v&winCreateNoWindowBit) != 0
-	case *ast.BinaryExpr:
-		if e.Op == token.OR {
-			return exprGuaranteedCreateNoWindow(e.X, winAlias, pkgConsts, scope) || exprGuaranteedCreateNoWindow(e.Y, winAlias, pkgConsts, scope)
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func parseSysProcAttrHiding(expr ast.Expr, winAlias string, pkgConsts map[string]uint64, scope *lexScope) (hw, cnw bool) {
-	if unary, ok := expr.(*ast.UnaryExpr); ok && unary.Op == token.AND {
-		expr = unary.X
-	}
-	comp, ok := expr.(*ast.CompositeLit)
-	if !ok {
-		return false, false
-	}
-	for _, elt := range comp.Elts {
-		kv, ok := elt.(*ast.KeyValueExpr)
-		if !ok {
-			continue
-		}
-		id, ok := kv.Key.(*ast.Ident)
-		if !ok {
-			continue
-		}
-		switch id.Name {
-		case "HideWindow":
-			if val, ok := kv.Value.(*ast.Ident); ok && scope.lookup(val.Name) == nil && val.Name == "true" {
-				hw = true
-			}
-		case "CreationFlags":
-			if exprGuaranteedCreateNoWindow(kv.Value, winAlias, pkgConsts, scope) {
-				cnw = true
-			}
-		}
-	}
-	return hw, cnw
-}
-
-// filterSourcesForWindowsTarget selects the exact non-test Go source files
-// compiled under GOOS=windows, GOARCH=amd64 with the given build tags using
-// go/build.Context.MatchFile (matching Go's real filename + //go:build rules).
 func filterSourcesForWindowsTarget(t *testing.T, all []source, tags []string) []source {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
@@ -176,118 +69,6 @@ func filterSourcesForWindowsTarget(t *testing.T, all []source, tags []string) []
 		}
 	}
 	return matched
-}
-
-type uintConstEntry struct {
-	expr     ast.Expr
-	winAlias string
-}
-
-func evalUintConstExpr(expr ast.Expr, winAlias string, rawEntries map[string]uintConstEntry, resolved map[string]uint64, failed map[string]bool, visiting map[string]bool) (uint64, bool) {
-	switch e := expr.(type) {
-	case *ast.ParenExpr:
-		return evalUintConstExpr(e.X, winAlias, rawEntries, resolved, failed, visiting)
-	case *ast.BasicLit:
-		if e.Kind != token.INT {
-			return 0, false
-		}
-		v, err := strconv.ParseUint(e.Value, 0, 64)
-		if err != nil {
-			return 0, false
-		}
-		return v, true
-	case *ast.SelectorExpr:
-		if id, ok := e.X.(*ast.Ident); ok && winAlias != "" && id.Name == winAlias && e.Sel.Name == "CREATE_NO_WINDOW" {
-			return winCreateNoWindowBit, true
-		}
-		return 0, false
-	case *ast.Ident:
-		if v, ok := resolved[e.Name]; ok {
-			return v, true
-		}
-		if failed[e.Name] || visiting[e.Name] {
-			return 0, false
-		}
-		sub, ok := rawEntries[e.Name]
-		if !ok {
-			return 0, false
-		}
-		visiting[e.Name] = true
-		v, ok := evalUintConstExpr(sub.expr, sub.winAlias, rawEntries, resolved, failed, visiting)
-		delete(visiting, e.Name)
-		if ok {
-			resolved[e.Name] = v
-		} else {
-			failed[e.Name] = true
-		}
-		return v, ok
-	case *ast.BinaryExpr:
-		if e.Op != token.OR {
-			return 0, false
-		}
-		l, ok1 := evalUintConstExpr(e.X, winAlias, rawEntries, resolved, failed, visiting)
-		r, ok2 := evalUintConstExpr(e.Y, winAlias, rawEntries, resolved, failed, visiting)
-		if ok1 && ok2 {
-			return l | r, true
-		}
-		return 0, false
-	default:
-		return 0, false
-	}
-}
-
-func collectPackageUintConstsForTarget(targetSources []source) map[string]map[string]uint64 {
-	rawByPkg := map[string]map[string]uintConstEntry{}
-	for _, s := range targetSources {
-		dir := s.dir()
-		winAlias := findImportAlias(s.file, "golang.org/x/sys/windows")
-		for _, decl := range s.file.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok || gd.Tok != token.CONST {
-				continue
-			}
-			var prevValues []ast.Expr
-			for _, sp := range gd.Specs {
-				vs, ok := sp.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				vals := vs.Values
-				if len(vals) > 0 {
-					prevValues = vals
-				} else {
-					vals = prevValues
-				}
-				for i, name := range vs.Names {
-					if i >= len(vals) {
-						continue
-					}
-					if rawByPkg[dir] == nil {
-						rawByPkg[dir] = map[string]uintConstEntry{}
-					}
-					rawByPkg[dir][name.Name] = uintConstEntry{expr: vals[i], winAlias: winAlias}
-				}
-			}
-		}
-	}
-	out := map[string]map[string]uint64{}
-	for dir, entries := range rawByPkg {
-		resolved := map[string]uint64{}
-		failed := map[string]bool{}
-		for name, entry := range entries {
-			if _, ok := resolved[name]; ok || failed[name] {
-				continue
-			}
-			visiting := map[string]bool{name: true}
-			if v, ok := evalUintConstExpr(entry.expr, entry.winAlias, entries, resolved, failed, visiting); ok {
-				resolved[name] = v
-			} else {
-				failed[name] = true
-			}
-		}
-		out[dir] = resolved
-	}
-	return out
 }
 
 func findImportAlias(f *ast.File, targetPath string) string {
@@ -329,11 +110,265 @@ func formatFuncOwnerName(d *ast.FuncDecl) string {
 	return fmt.Sprintf("%s.%s", recvStr, d.Name.Name)
 }
 
+func execCommandArg0(fset *token.FileSet, call *ast.CallExpr) string {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	idx := 0
+	if sel.Sel.Name == "CommandContext" {
+		idx = 1
+	}
+	if idx < len(call.Args) {
+		return renderExprShort(fset, call.Args[idx])
+	}
+	return ""
+}
+
+func collectDeclaredNames(root ast.Node, fnType *ast.FuncType, recv *ast.FieldList) map[string]bool {
+	names := map[string]bool{}
+	addFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, f := range fl.List {
+			for _, n := range f.Names {
+				if n.Name != "" && n.Name != "_" {
+					names[n.Name] = true
+				}
+			}
+		}
+	}
+	addFields(recv)
+	if fnType != nil {
+		addFields(fnType.Params)
+		addFields(fnType.Results)
+	}
+	ast.Inspect(root, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						names[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range x.Names {
+				if id.Name != "_" {
+					names[id.Name] = true
+				}
+			}
+		case *ast.RangeStmt:
+			if x.Tok == token.DEFINE {
+				if id, ok := x.Key.(*ast.Ident); ok && id.Name != "_" {
+					names[id.Name] = true
+				}
+				if id, ok := x.Value.(*ast.Ident); ok && id.Name != "_" {
+					names[id.Name] = true
+				}
+			}
+		case *ast.FuncLit:
+			addFields(x.Type.Params)
+			addFields(x.Type.Results)
+		}
+		return true
+	})
+	return names
+}
+
+func mutatesSysProcAttr(root ast.Node, varName string) bool {
+	mutated := false
+	ast.Inspect(root, func(n ast.Node) bool {
+		if mutated {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok {
+			return true
+		}
+		for _, lhs := range as.Lhs {
+			sel, ok := lhs.(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			// Matches v.SysProcAttr = ... or v.SysProcAttr.Field = ...
+			if sel.Sel.Name == "SysProcAttr" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == varName {
+					mutated = true
+					return false
+				}
+			} else if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "SysProcAttr" {
+				if id, ok := inner.X.(*ast.Ident); ok && id.Name == varName {
+					mutated = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return mutated
+}
+
+// analyzeFileExecHideConsole enforces a strict, single-pass syntactic invariant
+// on every exec.Command / exec.CommandContext call outside internal/executil:
+// either it is uniquely allowlisted by <file>:<receiverQualifiedOwner>#<idx>
+// + arg0, OR it is assigned to a single variable `v` whose IMMEDIATELY next
+// statement in the same block is `<unshadowed host|executil>.HideConsole(v)`
+// and `v.SysProcAttr` is never mutated anywhere in the enclosing function.
+func analyzeFileExecHideConsole(
+	fset *token.FileSet,
+	relPath string,
+	pkgDir string,
+	file *ast.File,
+	allowlist map[string]execAllowEntry,
+	seenAllow map[string]int,
+) []string {
+	execAlias := findStdImportAlias(file, "os/exec")
+	if execAlias == "" {
+		return nil
+	}
+	hostAlias := findImportAlias(file, "github.com/Nwflower/reims-go/internal/host")
+	executilAlias := findImportAlias(file, "github.com/Nwflower/reims-go/internal/executil")
+
+	isExecCmd := func(expr ast.Expr) (*ast.CallExpr, bool) {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok {
+			return nil, false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return nil, false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return call, ok && id.Name == execAlias && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext")
+	}
+
+	isValidImmediateHideStmt := func(stmt ast.Stmt, varName string, declared map[string]bool) bool {
+		es, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			return false
+		}
+		call, ok := es.X.(*ast.CallExpr)
+		if !ok || len(call.Args) != 1 {
+			return false
+		}
+		arg, ok := call.Args[0].(*ast.Ident)
+		if !ok || arg.Name != varName {
+			return false
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			id, ok := fn.X.(*ast.Ident)
+			if !ok || fn.Sel.Name != "HideConsole" || declared[id.Name] {
+				return false
+			}
+			return (hostAlias != "" && id.Name == hostAlias) || (executilAlias != "" && id.Name == executilAlias)
+		case *ast.Ident:
+			return pkgDir == "internal/host" && fn.Name == "HideConsole" && !declared["HideConsole"]
+		default:
+			return false
+		}
+	}
+
+	var issues []string
+
+	checkOwner := func(ownerName string, root ast.Node, fnType *ast.FuncType, recv *ast.FieldList) {
+		declared := collectDeclaredNames(root, fnType, recv)
+		// Map every safely-hidden *ast.CallExpr (single-assignment followed
+		// immediately by HideConsole(v) in the same block with no SysProcAttr mutation).
+		safeCalls := map[*ast.CallExpr]bool{}
+		ast.Inspect(root, func(n ast.Node) bool {
+			var stmts []ast.Stmt
+			switch x := n.(type) {
+			case *ast.BlockStmt:
+				stmts = x.List
+			case *ast.CaseClause:
+				stmts = x.Body
+			case *ast.CommClause:
+				stmts = x.Body
+			default:
+				return true
+			}
+			for i, stmt := range stmts {
+				as, ok := stmt.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+					continue
+				}
+				id, ok := as.Lhs[0].(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				call, ok := isExecCmd(as.Rhs[0])
+				if !ok {
+					continue
+				}
+				if i+1 < len(stmts) && isValidImmediateHideStmt(stmts[i+1], id.Name, declared) && !mutatesSysProcAttr(root, id.Name) {
+					safeCalls[call] = true
+				}
+			}
+			return true
+		})
+
+		// Single deterministic pass over all exec.Command* calls assigns unique indices.
+		callSeq := 0
+		ast.Inspect(root, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if _, isExec := isExecCmd(call); !isExec {
+				return true
+			}
+			callSeq++
+			if safeCalls[call] {
+				return true
+			}
+			key := fmt.Sprintf("%s:%s#%d", relPath, ownerName, callSeq)
+			arg0 := execCommandArg0(fset, call)
+			if entry, ok := allowlist[key]; ok {
+				seenAllow[key]++
+				if entry.arg0 != "" && arg0 != entry.arg0 {
+					pos := fset.Position(call.Pos())
+					issues = append(issues, fmt.Sprintf("%s:%d (%s): allowlist entry %s expects arg0=%q, got %q (callsite shifted?)", relPath, pos.Line, ownerName, key, entry.arg0, arg0))
+				}
+				return true
+			}
+			pos := fset.Position(call.Pos())
+			issues = append(issues, fmt.Sprintf("%s:%d (%s #%d): Windows subprocess via %s.Command* must use executil.CommandHidden/RunHidden or immediately call host.HideConsole/executil.HideConsole on the next statement without mutating SysProcAttr", relPath, pos.Line, ownerName, callSeq, execAlias))
+			return true
+		})
+	}
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body != nil {
+				checkOwner(formatFuncOwnerName(d), d.Body, d.Type, d.Recv)
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, val := range vs.Values {
+					name := "init"
+					if i < len(vs.Names) {
+						name = vs.Names[i].Name
+					}
+					checkOwner(name, val, nil, nil)
+				}
+			}
+		}
+	}
+	return issues
+}
+
 // TestWindowsBackgroundExecHidesConsole verifies EVERY exec.Command /
-// exec.CommandContext callsite across both default and release Windows build
-// targets using Go's real build matcher, lexical object identity, launch-site
-// checks, independent HideWindow/CreationFlags tracking, and verified
-// HideConsole / CREATE_NO_WINDOW provenance.
+// exec.CommandContext callsite across default, release, and desktop+production
+// Windows build targets using Go's real build matcher.
 func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
 	all := sources(t)
 	seenAcrossBuilds := map[string]bool{}
@@ -344,19 +379,17 @@ func TestWindowsBackgroundExecHidesConsole(t *testing.T) {
 	}{
 		{name: "windows/amd64", tags: nil},
 		{name: "windows/amd64+release", tags: []string{"release"}},
+		{name: "windows/amd64+desktop,production", tags: []string{"desktop", "production"}},
 	}
 
 	for _, target := range targets {
 		targetSources := filterSourcesForWindowsTarget(t, all, target.tags)
-		pkgUintConsts := collectPackageUintConstsForTarget(targetSources)
 		seenInTarget := map[string]int{}
-
 		for _, s := range targetSources {
 			if s.dir() == "internal/executil" {
 				continue
 			}
-			findings := analyzeFileExecHideConsole(fileSet, s.rel, s.dir(), s.file, pkgUintConsts[s.dir()], interactiveOrDetachedExecAllowlist, seenInTarget)
-			for _, msg := range findings {
+			for _, msg := range analyzeFileExecHideConsole(fileSet, s.rel, s.dir(), s.file, interactiveOrDetachedExecAllowlist, seenInTarget) {
 				t.Errorf("[%s] %s", target.name, msg)
 			}
 		}
@@ -382,6 +415,13 @@ func TestExecHideConsoleAnalyzerEdgeCases(t *testing.T) {
 		wantIssues bool
 	}{
 		{
+			name: "immediate_host_HideConsole_accepted",
+			src: `package p
+import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
+func f() { cmd := exec.Command("a"); host.HideConsole(cmd); _ = cmd.Run() }`,
+			wantIssues: false,
+		},
+		{
 			name: "run_before_hide_rejected",
 			src: `package p
 import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
@@ -396,32 +436,13 @@ func f() { cmd := exec.Command("a"); defer host.HideConsole(cmd); _ = cmd.Run() 
 			wantIssues: true,
 		},
 		{
-			name: "loop_revoke_then_break_rejected",
+			name: "subsequent_SysProcAttr_mutation_rejected",
 			src: `package p
 import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
 func f(ok bool) {
 	cmd := exec.Command("a")
 	host.HideConsole(cmd)
-loop:
-	for ok {
-		cmd.SysProcAttr = nil
-		break loop
-	}
-	_ = cmd.Run()
-}`,
-			wantIssues: true,
-		},
-		{
-			name: "inner_shadowed_cmd_does_not_hide_outer",
-			src: `package p
-import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
-func f() {
-	cmd := exec.Command("outer")
-	{
-		cmd := exec.Command("inner")
-		host.HideConsole(cmd)
-		_ = cmd.Run()
-	}
+	if ok { cmd.SysProcAttr = nil }
 	_ = cmd.Run()
 }`,
 			wantIssues: true,
@@ -436,27 +457,12 @@ func f(x fake) { cmd := exec.Command("a"); x.HideConsole(cmd); _ = cmd.Run() }`,
 			wantIssues: true,
 		},
 		{
-			name: "independent_HideWindow_and_CreationFlags_preserved",
+			name: "shadowed_host_import_rejected",
 			src: `package p
-import ("os/exec"; "syscall")
-func f() {
-	cmd := exec.Command("a")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.SysProcAttr.CreationFlags = 0
-	_ = cmd.Run()
-}`,
-			wantIssues: false,
-		},
-		{
-			name: "clearing_only_active_flag_rejected",
-			src: `package p
-import ("os/exec"; "syscall")
-func f() {
-	cmd := exec.Command("a")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.SysProcAttr.HideWindow = false
-	_ = cmd.Run()
-}`,
+import ("os/exec"; "github.com/Nwflower/reims-go/internal/host")
+type fake struct{}
+func (fake) HideConsole(*exec.Cmd) {}
+func f(host fake) { cmd := exec.Command("a"); host.HideConsole(cmd); _ = cmd.Run() }`,
 			wantIssues: true,
 		},
 	}
@@ -467,7 +473,7 @@ func f() {
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			issues := analyzeFileExecHideConsole(fset, "sample.go", "internal/sample", f, nil, nil, map[string]int{})
+			issues := analyzeFileExecHideConsole(fset, "sample.go", "internal/sample", f, nil, map[string]int{})
 			if tc.wantIssues && len(issues) == 0 {
 				t.Fatalf("expected analyzer to flag %s, got no issues", tc.name)
 			}

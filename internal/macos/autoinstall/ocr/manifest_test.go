@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPublishRapidOCRAssetSerializesConcurrentWrites(t *testing.T) {
@@ -130,9 +131,17 @@ func TestPublishRapidOCRAssetRefusesToReplaceExistingDirectory(t *testing.T) {
 type failingPartDownloader struct{}
 
 func (failingPartDownloader) DownloadAndWait(_ context.Context, opts DownloadOptions) (string, error) {
-	// Simulate internal/fetch writing a partial download file before timing out.
-	_ = os.WriteFile(opts.Dest+".part", []byte("partial-data"), 0o644)
-	return "", errors.New("simulated mirror timeout")
+	// Simulate Windows async-cancel timing: keep .part open for 40ms AFTER
+	// DownloadAndWait returns an error so the initial RemoveAll hits a sharing lock.
+	f, err := os.Create(opts.Dest + ".part")
+	if err == nil {
+		_, _ = f.WriteString("partial-data")
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			_ = f.Close()
+		}()
+	}
+	return "", errors.New("simulated mirror cancel")
 }
 
 func TestFetchAssetWithFallbackCleansUpPartFilesOnFailure(t *testing.T) {

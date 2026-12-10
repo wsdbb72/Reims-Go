@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const (
@@ -267,14 +268,13 @@ func unregisterTrackedSymlink(symlinks []*trackedSymlink, rel string, removedInf
 	return kept
 }
 
-func unregisterTrackedFile(extractedFiles map[string]os.FileInfo, rel string, removedInfo os.FileInfo) {
+func unregisterTrackedFile(extractedFiles map[string]os.FileInfo, rel string) {
 	delete(extractedFiles, rel)
-	if removedInfo == nil {
-		return
-	}
-	for k, info := range extractedFiles {
-		if os.SameFile(info, removedInfo) {
-			delete(extractedFiles, k)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		for k := range extractedFiles {
+			if strings.EqualFold(k, rel) {
+				delete(extractedFiles, k)
+			}
 		}
 	}
 }
@@ -321,21 +321,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 		totalWritten      int64
 		totalSymlinkSteps int
 	)
-	firstHeader := true
 	for {
-		if !firstHeader {
-			// Drain any unread bytes of the previous entry (e.g. skipped by Filter)
-			// before arming the physical header counter for the next header block.
-			if _, err := io.Copy(io.Discard, tr); err != nil {
-				if budget.exceeded {
-					return errors.New("tar archive exceeds maximum decoded byte budget")
-				}
-				return fmt.Errorf("skip tar entry payload: %w", err)
-			}
-			hdrCounter.armNextHeader()
-		}
-		firstHeader = false
-
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
@@ -403,7 +389,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, outRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, outRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, outRel)
 
 			mode := opts.FileMode
 			if mode == 0 {
@@ -453,7 +439,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace hardlink %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, cleanRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, cleanRel)
 			if err := root.Link(filepath.FromSlash(linkRel), filepath.FromSlash(cleanRel)); err != nil {
 				return fmt.Errorf("create hardlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
 			}
@@ -488,7 +474,7 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 				return fmt.Errorf("replace symlink %s: %w", hdr.Name, err)
 			}
 			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
-			unregisterTrackedFile(extractedFiles, cleanRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, cleanRel)
 			if err := root.Symlink(filepath.FromSlash(normLink), filepath.FromSlash(cleanRel)); err != nil {
 				// Windows without Developer Mode or admin rights denies os.Symlink;
 				// fall back to bounded root-confined copying only when the final
@@ -514,8 +500,10 @@ func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 			}
 			linkInfo, lerr := root.Lstat(filepath.FromSlash(cleanRel))
 			if lerr != nil {
-				_ = root.Remove(filepath.FromSlash(cleanRel))
 				return fmt.Errorf("stat created symlink %s: %w", hdr.Name, lerr)
+			}
+			if linkInfo.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("created symlink %s was replaced before verification", hdr.Name)
 			}
 			symlinks = append(symlinks, &trackedSymlink{rel: cleanRel, rawTarget: normLink, info: linkInfo})
 		default:

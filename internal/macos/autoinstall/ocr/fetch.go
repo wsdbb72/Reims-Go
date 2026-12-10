@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Nwflower/reims-go/pkg/archive"
 	"github.com/Nwflower/reims-go/pkg/atomicfile"
@@ -205,8 +206,11 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			AllowCustomMirror: cand.custom,
 		})
 		if err != nil {
-			_ = os.RemoveAll(attemptDir)
-			errs = append(errs, fmt.Sprintf("%s: %v", cand.url, err))
+			if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v (cleanup failed: %v)", cand.url, err, rmErr))
+			} else {
+				errs = append(errs, fmt.Sprintf("%s: %v", cand.url, err))
+			}
 			continue
 		}
 		if gotPath == "" {
@@ -217,21 +221,49 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			if gotPath != partDest {
 				_ = os.Remove(gotPath)
 			}
-			_ = os.RemoveAll(attemptDir)
-			errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s)", cand.url, actual, wantHash))
+			if rmErr := removeAttemptDirWithRetry(attemptDir); rmErr != nil {
+				errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s; cleanup failed: %v)", cand.url, actual, wantHash, rmErr))
+			} else {
+				errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s)", cand.url, actual, wantHash))
+			}
 			continue
 		}
 		pubErr := publishRapidOCRAsset(destDir, spec.Name, gotPath, wantHash)
-		_ = os.RemoveAll(attemptDir)
+		rmErr := removeAttemptDirWithRetry(attemptDir)
 		if pubErr != nil {
 			if gotPath != partDest {
 				_ = os.Remove(gotPath)
+			}
+			if rmErr != nil {
+				return "", errors.Join(pubErr, rmErr)
 			}
 			return "", pubErr
 		}
 		return finalDest, nil
 	}
 	return "", fmt.Errorf("all RapidOCR mirrors failed for %s: %s", spec.Name, strings.Join(errs, "; "))
+}
+
+// removeAttemptDirWithRetry removes a per-attempt staging directory, retrying
+// briefly to tolerate Windows async-cancel races where the host download
+// goroutine finishes closing its .part file handle a few milliseconds after cancel.
+func removeAttemptDirWithRetry(dir string) error {
+	var lastErr error
+	delay := 15 * time.Millisecond
+	for attempt := 0; attempt < 12; attempt++ {
+		lastErr = os.RemoveAll(dir)
+		if lastErr == nil {
+			return nil
+		}
+		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		time.Sleep(delay)
+		if delay < 150*time.Millisecond {
+			delay += 15 * time.Millisecond
+		}
+	}
+	return lastErr
 }
 
 func publishRapidOCRAsset(destDir, name, stagedPath, sha256Hex string) error {

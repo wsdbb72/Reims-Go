@@ -281,8 +281,8 @@ func (d *StambhaDriver) launchPlan(ctx context.Context, vmDir string, profile st
 	}
 	env := rt.BuildChildEnv(&cfg, inst)
 	cmd := exec.CommandContext(ctx, engine, args...)
-	cmd.Env = env
 	host.HideConsole(cmd)
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -987,8 +987,8 @@ func (d *StambhaDriver) ReadLogs(_ context.Context, name string, serial bool) (s
 
 func inspectStambhaImage(ctx context.Context, qemuImg, path string, env []string) (string, error) {
 	cmd := exec.CommandContext(ctx, qemuImg, "info", "--output=json", path)
-	cmd.Env = env
 	host.HideConsole(cmd)
+	cmd.Env = env
 	raw, err := cmd.Output()
 	if err != nil {
 		var exit *exec.ExitError

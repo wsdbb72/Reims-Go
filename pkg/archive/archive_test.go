@@ -423,4 +423,58 @@ func TestValidateSymlinkRejectsWindowsDirectoryJunction(t *testing.T) {
 	if err := VerifyContainedSymlinks(rootDir); err == nil {
 		t.Fatal("expected VerifyContainedSymlinks to reject directory junction inside root")
 	}
+	if err := VerifyContainedSymlinks(juncPath); err == nil {
+		t.Fatal("expected VerifyContainedSymlinks to reject directory junction passed as root")
+	}
+}
+
+func TestExtractZipCentralDirWalkRejectsSpoofedEOCDCount(t *testing.T) {
+	// Build a real 4-entry zip, then tamper EOCD totalEntries down to 1 so only
+	// an actual Central Directory walk catches MaxEntries=2 before zip.NewReader.
+	z := buildTestZip(t, []struct {
+		name string
+		body []byte
+		mode os.FileMode
+	}{
+		{name: "1.txt", body: []byte("1")},
+		{name: "2.txt", body: []byte("2")},
+		{name: "3.txt", body: []byte("3")},
+		{name: "4.txt", body: []byte("4")},
+	})
+	raw, err := os.ReadFile(z)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eocdOff := bytes.LastIndex(raw, []byte{'P', 'K', 5, 6})
+	if eocdOff < 0 {
+		t.Fatal("EOCD not found in test zip")
+	}
+	binary.LittleEndian.PutUint16(raw[eocdOff+8:eocdOff+10], 1)
+	binary.LittleEndian.PutUint16(raw[eocdOff+10:eocdOff+12], 1)
+	if err := os.WriteFile(z, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExtractZip(z, t.TempDir(), Options{MaxEntries: 2}); err == nil || !strings.Contains(err.Error(), "maximum entry count") {
+		t.Fatalf("expected Central Directory walk to reject spoofed EOCD with 4 actual entries, got: %v", err)
+	}
+}
+
+func TestExtractTarOverwriteOneHardlinkPreservesSiblingName(t *testing.T) {
+	tarBytes := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o644, Size: 3, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("old"))
+		_ = tw.WriteHeader(&tar.Header{Name: "b.txt", Typeflag: tar.TypeLink, Linkname: "a.txt"})
+		_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o644, Size: 3, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("new"))
+		_ = tw.WriteHeader(&tar.Header{Name: "c.txt", Typeflag: tar.TypeLink, Linkname: "b.txt"})
+	})
+	dst := t.TempDir()
+	if err := ExtractTar(bytes.NewReader(tarBytes), dst, Options{AllowHardlinks: true}); err != nil {
+		t.Fatalf("ExtractTar failed when linking sibling hardlink after overwriting original name: %v", err)
+	}
+	gotA, _ := os.ReadFile(filepath.Join(dst, "a.txt"))
+	gotC, _ := os.ReadFile(filepath.Join(dst, "c.txt"))
+	if string(gotA) != "new" || string(gotC) != "old" {
+		t.Fatalf("got a=%q c=%q, want a=new c=old", string(gotA), string(gotC))
+	}
 }

@@ -130,6 +130,42 @@ func avoidSurrogateSplit(u16 []uint16, cut int) int {
 	return cut
 }
 
+func appendEllipsisWithinWidth(u16 []uint16, ellipsis string, maxW int32, fitFn func(u16 []uint16, maxW int32) int) string {
+	for len(u16) > 0 && u16[len(u16)-1] == ' ' {
+		u16 = u16[:len(u16)-1]
+	}
+	if ellipsis == "" {
+		return string(utf16.Decode(u16))
+	}
+	ellU16 := utf16.Encode([]rune(ellipsis))
+	combined := make([]uint16, 0, len(u16)+len(ellU16))
+	combined = append(combined, u16...)
+	combined = append(combined, ellU16...)
+	if fitFn(combined, maxW) >= len(combined) {
+		return string(utf16.Decode(combined))
+	}
+	// Trim trailing units from u16 until u16[:k] + ellipsis fits inside maxW
+	// without splitting a UTF-16 surrogate pair.
+	k := len(u16)
+	for k > 0 {
+		k--
+		if k > 0 && isHighSurrogate(u16[k-1]) {
+			k--
+		}
+		trimmed := u16[:k]
+		for len(trimmed) > 0 && trimmed[len(trimmed)-1] == ' ' {
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		cand := make([]uint16, 0, len(trimmed)+len(ellU16))
+		cand = append(cand, trimmed...)
+		cand = append(cand, ellU16...)
+		if fitFn(cand, maxW) >= len(cand) {
+			return string(utf16.Decode(cand))
+		}
+	}
+	return ellipsis
+}
+
 // wrapUTF16 splits text into visual lines using fitFn (returning how many
 // UTF-16 code units fit inside maxW) while respecting MaxLines across all
 // paragraphs, surrogate pairs, Latin word boundaries, and CJK punctuation rules.
@@ -156,7 +192,7 @@ func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint1
 						if opts.KeepRemainderOnLastLine {
 							line = line + " " + strings.Join(paras[pIdx+1:], " ")
 						} else if opts.Ellipsis != "" {
-							line = strings.TrimRight(line, " ") + opts.Ellipsis
+							line = appendEllipsisWithinWidth(u16, opts.Ellipsis, maxW, fitFn)
 						}
 					}
 					out = append(out, line)
@@ -200,18 +236,17 @@ func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint1
 				out = append(out, rem)
 				return out
 			}
-			line := strings.TrimRight(string(utf16.Decode(u16[:cut])), " ")
-			out = append(out, line)
+			lineU16 := u16[:cut]
 			u16 = u16[cut:]
 			for len(u16) > 0 && u16[0] == ' ' {
 				u16 = u16[1:]
 			}
-			if opts.MaxLines > 0 && len(out) >= opts.MaxLines && (len(u16) > 0 || hasMoreParas) {
-				if opts.Ellipsis != "" {
-					out[len(out)-1] = strings.TrimRight(out[len(out)-1], " ") + opts.Ellipsis
-				}
+			if opts.MaxLines > 0 && len(out)+1 >= opts.MaxLines && (len(u16) > 0 || hasMoreParas) {
+				out = append(out, appendEllipsisWithinWidth(lineU16, opts.Ellipsis, maxW, fitFn))
 				return out
 			}
+			line := strings.TrimRight(string(utf16.Decode(lineU16)), " ")
+			out = append(out, line)
 		}
 	}
 	return out

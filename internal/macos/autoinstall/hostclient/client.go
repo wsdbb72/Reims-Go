@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"sync"
+	"time"
 
 	"github.com/Nwflower/reims-go/internal/macos/autoinstall/ocr"
 	"github.com/Nwflower/reims-go/pkg/pluginsdk"
@@ -268,6 +269,14 @@ func (c *InProcessClient) DownloadAndWait(ctx context.Context, opts ocr.Download
 		return "", fmt.Errorf("download ended with status %s", ev.Status)
 	case <-ctx.Done():
 		_ = c.call(context.Background(), "host/download.cancel", map[string]any{"id": id}, nil)
+		// Wait briefly for the host's terminal progress event so Windows file
+		// handles on the .part file are closed before the caller cleans up.
+		drainTimer := time.NewTimer(2 * time.Second)
+		defer drainTimer.Stop()
+		select {
+		case <-ch:
+		case <-drainTimer.C:
+		}
 		return "", ctx.Err()
 	}
 }

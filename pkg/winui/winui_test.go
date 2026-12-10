@@ -58,10 +58,11 @@ func TestWrapUTF16Rules(t *testing.T) {
 		t.Fatalf("CJK kinsoku wrap = %#v", cjk)
 	}
 
-	// Multiple short paragraphs must still honor MaxLines and append Ellipsis.
-	multi := wrapUTF16("one\ntwo\nthree\nfour", 200, WrapOptions{MaxLines: 2, Ellipsis: "…"}, fit10)
-	if len(multi) != 2 || multi[0] != "one" || multi[1] != "two…" {
-		t.Fatalf("multi-paragraph MaxLines wrap = %#v", multi)
+	// Multiple short paragraphs must still honor MaxLines and append Ellipsis
+	// without overflowing maxW when the last visible paragraph fills maxW exactly.
+	multi := wrapUTF16("12345\n67890\nabcde", 50, WrapOptions{MaxLines: 2, Ellipsis: "…"}, fit10)
+	if len(multi) != 2 || multi[0] != "12345" || multi[1] != "6789…" {
+		t.Fatalf("multi-paragraph exact-fit MaxLines wrap = %#v", multi)
 	}
 
 	// Closing punctuation pullback after a supplementary-plane emoji (UTF-16
