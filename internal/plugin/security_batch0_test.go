@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -153,9 +155,11 @@ func TestDownloaderProgressHubThrottlesBoundsAndDropsLateFrames(t *testing.T) {
 	// Immediate second intermediate frame within minInterval is throttled.
 	now = now.Add(10 * time.Millisecond)
 	send(20, 100, "throttled")
-	// Final frame (done >= total) bypasses throttle.
+	// Final frame (done >= total) bypasses throttle once; duplicate terminal frames are dropped.
 	now = now.Add(10 * time.Millisecond)
 	send(100, 100, "done")
+	now = now.Add(time.Second)
+	send(100, 100, "duplicate-done")
 	// Late frame after unregister is dropped.
 	unregister()
 	now = now.Add(time.Second)
@@ -169,5 +173,99 @@ func TestDownloaderProgressHubThrottlesBoundsAndDropsLateFrames(t *testing.T) {
 	}
 	if got[1].Done != 100 || got[1].Message != "done" {
 		t.Fatalf("final frame = %+v", got[1])
+	}
+}
+
+func TestDownloaderProgressHubConcurrentTerminalAndUnregister(t *testing.T) {
+	hub := newDownloaderProgressHub()
+	var (
+		closed        atomic.Bool
+		terminalCount atomic.Int32
+		lateInvoke    atomic.Bool
+	)
+	id, unregister := hub.register(func(p downloader.Progress) {
+		if closed.Load() {
+			lateInvoke.Store(true)
+		}
+		if p.Total > 0 && p.Done >= p.Total {
+			terminalCount.Add(1)
+		}
+	})
+	raw, _ := json.Marshal(map[string]any{"download_id": id, "done": 100, "total": 100, "message": "done"})
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = hub.handleRPC(context.Background(), raw)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		unregister()
+		closed.Store(true)
+	}()
+	wg.Wait()
+	if lateInvoke.Load() {
+		t.Fatal("callback ran after unregister completed")
+	}
+	if terminalCount.Load() > 1 {
+		t.Fatalf("delivered %d terminal frames, want <= 1", terminalCount.Load())
+	}
+}
+
+// TestReverseHostAPIDoesNotDeadlockWhenInUseProbeReentersStartMu verifies that
+// a guest-driver plugin calling host/audit synchronously during
+// plugin/initialize does not deadlock when Registry has an in-use checker that
+// calls back into the Sidecar supervisor (acquiring startMu).
+func TestReverseHostAPIDoesNotDeadlockWhenInUseProbeReentersStartMu(t *testing.T) {
+	reg := NewRegistry(nil)
+	manifest := Manifest{
+		ID:      "vendor.driver",
+		Version: "1.0.0",
+		Name:    LocalizedText{EnUS: "Driver"},
+		Contributes: Contributes{
+			GuestDrivers: []GuestDriverContribution{{ID: "vendor.driver.vm", Name: LocalizedText{EnUS: "VM"}}},
+		},
+	}
+	if err := reg.Register(PluginDef{
+		Manifest: manifest,
+		Source:   SourceBuiltin,
+		Desired:  true,
+		Activate: func(context.Context, *Scope) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Reconcile(context.Background())
+
+	broker := NewBroker(PluginsLayout{Root: t.TempDir()}, reg, nil)
+	sup := NewSidecarSupervisor(SidecarOptions{PluginID: "vendor.driver", Broker: broker, Registry: reg})
+	reg.SetInUseChecker(func(pluginID string) (bool, string, error) {
+		// Simulates driver/list probing the Sidecar while startMu is held during handshake.
+		sup.startMu.Lock()
+		sup.startMu.Unlock()
+		return false, "", nil
+	})
+
+	hostRead, pluginWrite := net.Pipe()
+	pluginRead, hostWrite := net.Pipe()
+	hostConn := sidecarproc.NewRPCConn(hostRead, hostWrite)
+	pluginConn := sidecarproc.NewRPCConn(pluginRead, pluginWrite)
+	t.Cleanup(func() {
+		hostConn.Close()
+		pluginConn.Close()
+	})
+	sup.registerReverseHostAPI(hostConn)
+
+	// Simulate Sidecar handshake holding startMu while plugin/initialize calls host/audit.
+	sup.startMu.Lock()
+	defer sup.startMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out pluginproto.OKResult
+	if err := pluginConn.Call(ctx, "host/audit", pluginproto.AuditParams{Message: "init"}, &out); err != nil {
+		t.Fatalf("host/audit during startMu deadlock check failed: %v", err)
 	}
 }

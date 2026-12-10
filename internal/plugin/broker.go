@@ -151,58 +151,11 @@ func netPermissionMatches(permission string, u *url.URL) bool {
 	return spec == host
 }
 
-// ErrNetOriginNotDeclared is returned by Broker.AuthorizeNetOrigin when the URL
-// is syntactically valid and safe (no userinfo, allowed scheme, active plugin,
-// within rate limits) but its origin is not listed in the plugin's net: grants.
+// ErrNetOriginNotDeclared is returned by Broker.CheckNetOrigin /
+// AuthorizeNetOrigin when the URL is syntactically valid and safe (no userinfo,
+// allowed scheme, active plugin) but its origin is not listed in the plugin's
+// net: grants.
 var ErrNetOriginNotDeclared = errors.New("network origin not declared")
-
-// AuthorizeNetOrigin checks that pluginID is active and may reach rawURL: the
-// URL must name a `net:` origin the plugin declared, use HTTPS (plain HTTP is
-// allowed for loopback only) and carry no user info.
-func (b *Broker) AuthorizeNetOrigin(pluginID, rawURL string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return fmt.Errorf("invalid URL %q", rawURL)
-	}
-	if u.User != nil {
-		b.Audit(pluginID, "DENY", "URL with user info")
-		return errors.New("URLs with user info are not allowed")
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !IsLoopbackHost(u.Hostname()) {
-			b.Audit(pluginID, "DENY", "plain HTTP to "+u.Hostname())
-			return fmt.Errorf("plain HTTP is only allowed for loopback hosts, not %q", u.Hostname())
-		}
-	default:
-		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
-	}
-	if b.reg == nil {
-		return errors.New("registry unavailable")
-	}
-	info, ok := b.reg.Info(pluginID)
-	if !ok {
-		return fmt.Errorf("unknown plugin %q", pluginID)
-	}
-	if info.State != StateActive && info.State != StateDegraded {
-		return fmt.Errorf("plugin %q is not active (state=%s)", pluginID, info.State)
-	}
-	if info.NeedsApproval {
-		return fmt.Errorf("plugin %q requires permission approval", pluginID)
-	}
-	for _, p := range info.Permissions {
-		if netPermissionMatches(p.Name, u) {
-			if !b.allowRate(pluginID) {
-				b.Audit(pluginID, "RATE_LIMIT", "net:"+u.Host)
-				return fmt.Errorf("plugin %q exceeded Host API rate limit", pluginID)
-			}
-			return nil
-		}
-	}
-	b.Audit(pluginID, "DENY", "undeclared network origin "+u.Scheme+"://"+u.Host)
-	return fmt.Errorf("%w: plugin %q has not declared net:%s://%s", ErrNetOriginNotDeclared, pluginID, u.Scheme, u.Host)
-}
 
 func vmRefMapKey(driverID, name string) string {
 	return strings.ToLower(strings.TrimSpace(driverID)) + "\x00" + strings.ToLower(strings.TrimSpace(name))

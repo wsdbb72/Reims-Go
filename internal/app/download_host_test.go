@@ -226,7 +226,7 @@ func TestHostDownloadCancelIsPerPlugin(t *testing.T) {
 }
 
 func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
-	client := safeDownloadClient("https://downloads.example.com/file", 0, true)
+	client := safeDownloadClient("https://downloads.example.com/file", 0, true, nil)
 	req := func(raw string) *http.Request {
 		u, _ := url.Parse(raw)
 		return &http.Request{URL: u}
@@ -256,13 +256,22 @@ func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
 	if err := client.CheckRedirect(req("https://8.8.8.8/x"), long); err == nil {
 		t.Error("an eleventh redirect was allowed")
 	}
-	// A loopback origin the plugin declared may redirect within loopback.
-	local := safeDownloadClient("http://127.0.0.1:1/f", 0, true)
+	// A loopback origin the plugin declared may redirect within that same loopback endpoint,
+	// but MUST NOT redirect to private LAN or other loopback ports.
+	local := safeDownloadClient("http://127.0.0.1:1/f", 0, true, nil)
 	if err := local.CheckRedirect(req("http://127.0.0.1:1/g"), []*http.Request{req("http://127.0.0.1:1/f")}); err != nil {
-		t.Errorf("a loopback redirect from a loopback origin was refused: %v", err)
+		t.Errorf("a same-endpoint loopback redirect from a declared loopback origin was refused: %v", err)
+	}
+	for name, target := range map[string]string{
+		"private LAN from loopback":        "http://192.168.1.1/secret",
+		"other loopback port from loopback": "http://127.0.0.1:9999/other",
+	} {
+		if err := local.CheckRedirect(req(target), []*http.Request{req("http://127.0.0.1:1/f")}); err == nil {
+			t.Errorf("declared loopback redirect to %s (%s) must be rejected", name, target)
+		}
 	}
 	// An undeclared custom mirror confirmed on loopback must NOT redirect to internal/private hosts.
-	customLocal := safeDownloadClient("http://127.0.0.1:1/f", 0, false)
+	customLocal := safeDownloadClient("http://127.0.0.1:1/f", 0, false, nil)
 	for name, target := range map[string]string{
 		"private LAN": "http://192.168.1.1/secret",
 		"link local":  "http://169.254.169.254/latest/meta-data",
@@ -271,6 +280,36 @@ func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
 		if err := customLocal.CheckRedirect(req(target), []*http.Request{req("http://127.0.0.1:1/f")}); err == nil {
 			t.Errorf("custom mirror loopback redirect to %s (%s) must be rejected", name, target)
 		}
+	}
+}
+
+func TestHostDownloadRateLimitEnforcedBeforeCustomMirrorPrompt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	e := newDownloadTestEnv(t, srv.URL)
+	prompted := false
+	e.app.confirmEmit = func(p ConfirmPrompt) {
+		prompted = true
+		go func() { _ = e.app.ResolveConfirmRequest(p.ID, true, 0, false) }()
+	}
+	// Exhaust the plugin's Host API rate limit before invoking custom mirror.
+	for i := 0; i < 120; i++ {
+		if err := e.h.Broker.AuthorizeAll(e.plugin, "host/download.start", nil); err != nil {
+			t.Fatalf("setup rate call %d failed: %v", i+1, err)
+		}
+	}
+	if _, err := e.start(t, e.plugin, map[string]any{
+		"url":                 "https://mirror.example.com/file.bin",
+		"sha256":              sum([]byte("ok")),
+		"dest":                "file.bin",
+		"allow_custom_mirror": true,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "rate limit") {
+		t.Fatalf("err = %v, want rate limit rejection", err)
+	}
+	if prompted {
+		t.Fatal("rate-limited custom mirror still triggered a confirmation prompt")
 	}
 }
 

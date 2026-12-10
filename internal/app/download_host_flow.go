@@ -129,37 +129,15 @@ func rejectInternalHost(host string) error {
 }
 
 // safeDownloadClient follows at most ten redirects, never from HTTPS to plain
-// HTTP, and, unless allowLoopbackInternal is true and the first URL was
-// loopback, never to an internal address (enforced at both redirect check and
-// actual dial time via netproxy.SafeTransport). connectTimeout > 0 tightens
-// dial/TLS/header timeouts for fast mirror failover.
-func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopbackInternal bool) *http.Client {
-	allowInternal := false
-	exactLoopbackAddr := ""
-	if parsed, err := url.Parse(strings.TrimSpace(initial)); err == nil && parsed != nil {
-		host := parsed.Hostname()
-		if plugin.IsLoopbackHost(host) {
-			if allowLoopbackInternal {
-				allowInternal = true
-			} else if ip := net.ParseIP(host); ip != nil {
-				port := parsed.Port()
-				if port == "" {
-					if strings.EqualFold(parsed.Scheme, "https") {
-						port = "443"
-					} else {
-						port = "80"
-					}
-				}
-				exactLoopbackAddr = net.JoinHostPort(ip.String(), port)
-			}
-		}
+// HTTP, and enforces public IP validation at both redirect and dial time.
+// When allowedLoopback is non-nil, only that pinned loopback endpoint may be
+// dialed; allowLoopbackRedirect permits redirects only within that same pinned
+// loopback endpoint (false for undeclared custom mirrors).
+func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopbackRedirect bool, allowedLoopback *netproxy.LoopbackEndpoint) *http.Client {
+	if allowedLoopback == nil && strings.TrimSpace(initial) != "" {
+		allowedLoopback, _ = netproxy.ResolveLoopbackEndpoint(context.Background(), initial, nil)
 	}
-	var tr *http.Transport
-	if exactLoopbackAddr != "" {
-		tr = netproxy.SafeTransportAllowingExactLoopback(connectTimeout, exactLoopbackAddr)
-	} else {
-		tr = netproxy.SafeTransport(connectTimeout, allowInternal)
-	}
+	tr := netproxy.SafeTransport(connectTimeout, allowedLoopback)
 	client := &http.Client{Transport: netproxy.WrapRoundTripper(tr)}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= downloadMaxRedirects {
@@ -174,10 +152,11 @@ func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopb
 		if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
 			return errors.New("redirect from HTTPS to plain HTTP is not allowed")
 		}
-		if !allowInternal {
-			if err := rejectInternalHost(req.URL.Hostname()); err != nil {
-				return err
-			}
+		if allowLoopbackRedirect && allowedLoopback != nil && allowedLoopback.MatchesURL(req.URL) {
+			return nil
+		}
+		if err := rejectInternalHost(req.URL.Hostname()); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -235,12 +214,20 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 	if err != nil {
 		return nil, err
 	}
+	if kernel == nil && broker != nil {
+		// Direct test callers bypass hostMethod's AuthorizeAll; charge one
+		// rate-limit token up front before DNS lookups or confirmation prompts.
+		if err := broker.AuthorizeAll(pluginID, "host/download.start", nil); err != nil {
+			return nil, err
+		}
+	}
 	want := strings.ToLower(strings.TrimSpace(req.SHA256))
 	if want != "" && !isHex64(want) {
 		return nil, errors.New("sha256 must be 64 hex digits")
 	}
 	usedCustomMirror := false
-	if err := broker.AuthorizeNetOrigin(pluginID, req.URL); err != nil {
+	var fileLoopback *netproxy.LoopbackEndpoint
+	if err := broker.CheckNetOrigin(pluginID, req.URL); err != nil {
 		if !req.AllowCustomMirror || !errors.Is(err, plugin.ErrNetOriginNotDeclared) {
 			return nil, err
 		}
@@ -255,10 +242,13 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 			broker.Audit(pluginID, "DENY", "custom mirror URL with user info")
 			return nil, errors.New("URLs with user info are not allowed")
 		}
-		if !plugin.IsLoopbackHost(parsed.Hostname()) {
-			if hostErr := rejectInternalHost(parsed.Hostname()); hostErr != nil {
-				return nil, hostErr
+		if plugin.IsLoopbackHost(parsed.Hostname()) {
+			fileLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.URL, nil)
+			if err != nil {
+				return nil, err
 			}
+		} else if hostErr := rejectInternalHost(parsed.Hostname()); hostErr != nil {
+			return nil, hostErr
 		}
 		origin := parsed.Scheme + "://" + parsed.Host
 		loc := a.computerUseLocale()
@@ -280,9 +270,19 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 		}
 		broker.Audit(pluginID, "DOWNLOAD_MIRROR_APPROVED", origin)
 		usedCustomMirror = true
+	} else {
+		fileLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.URL, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
+	var checksumLoopback *netproxy.LoopbackEndpoint
 	if strings.TrimSpace(req.SHA256URL) != "" {
-		if err := broker.AuthorizeNetOrigin(pluginID, req.SHA256URL); err != nil {
+		if err := broker.CheckNetOrigin(pluginID, req.SHA256URL); err != nil {
+			return nil, err
+		}
+		checksumLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.SHA256URL, nil)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -349,9 +349,9 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 	pluginDownloads.mu.Unlock()
 
 	go func() {
-		// Undeclared custom mirrors must never gain internal/LAN redirect
-		// privileges even if the initial user-confirmed URL was loopback.
-		client := safeDownloadClient(req.URL, connectTimeout, !usedCustomMirror)
+		// Each URL gets its own scoped transport & redirect policy so a
+		// loopback checksum or file URL never widens internal access for the other.
+		fileClient := safeDownloadClient(req.URL, connectTimeout, !usedCustomMirror, fileLoopback)
 		var lastNotify atomic.Int64
 		progress := func(done, total int64) {
 			percent := -1.0
@@ -366,10 +366,11 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 		}
 		var err error
 		if want == "" {
-			want, err = resolveExpectedSum(ctx, client, req.SHA256URL, req.SHA256Name)
+			checksumClient := safeDownloadClient(req.SHA256URL, connectTimeout, true, checksumLoopback)
+			want, err = resolveExpectedSum(ctx, checksumClient, req.SHA256URL, req.SHA256Name)
 		}
 		if err == nil {
-			_, err = fetch.ResumeDirect(ctx, client, req.URL, dest, req.Size, want, progress,
+			_, err = fetch.ResumeDirect(ctx, fileClient, req.URL, dest, req.Size, want, progress,
 				fetch.ResumeOptions{MaxBytes: downloadMaxBytes, StallTimeout: stallTimeout})
 		}
 		pluginDownloads.mu.Lock()

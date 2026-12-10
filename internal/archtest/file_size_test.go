@@ -39,7 +39,6 @@ var oversizeGoFiles = map[string]int{
 	"internal/macos/reims/compat_test.go":                 870,
 	"internal/macos/reims/reims.go":                       996,
 	"internal/macos/stambhadriver/stambha.go":             1320,
-	"internal/plugin/broker.go":                           789,
 	"internal/plugin/manager.go":                          1592,
 	"internal/plugin/manager_locale.go":                   844,
 	"internal/plugin/market/market.go":                    927,

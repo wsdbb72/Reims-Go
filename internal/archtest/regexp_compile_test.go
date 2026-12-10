@@ -18,7 +18,7 @@ func TestNoStaticRegexpCompileInLoops(t *testing.T) {
 		if regexpAlias == "" {
 			continue
 		}
-		walkStaticRegexpInLoops(t, s.rel, s.file, regexpAlias)
+		checkStaticRegexpInLoops(t, s.rel, s.file, regexpAlias, 0)
 	}
 }
 
@@ -34,7 +34,6 @@ func findStdImportAlias(f *ast.File, pkgPath string) string {
 			}
 			return imp.Name.Name
 		}
-		// Return the final path segment.
 		for i := len(pkgPath) - 1; i >= 0; i-- {
 			if pkgPath[i] == '/' {
 				return pkgPath[i+1:]
@@ -45,51 +44,7 @@ func findStdImportAlias(f *ast.File, pkgPath string) string {
 	return ""
 }
 
-func walkStaticRegexpInLoops(t *testing.T, rel string, f *ast.File, alias string) {
-	t.Helper()
-	loopDepth := 0
-	ast.Inspect(f, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		switch node := n.(type) {
-		case *ast.ForStmt:
-			loopDepth++
-			if node.Init != nil {
-				inspectNode(t, rel, node.Init, alias, &loopDepth)
-			}
-			if node.Cond != nil {
-				inspectNode(t, rel, node.Cond, alias, &loopDepth)
-			}
-			if node.Post != nil {
-				inspectNode(t, rel, node.Post, alias, &loopDepth)
-			}
-			if node.Body != nil {
-				inspectNode(t, rel, node.Body, alias, &loopDepth)
-			}
-			loopDepth--
-			return false
-		case *ast.RangeStmt:
-			loopDepth++
-			if node.X != nil {
-				inspectNode(t, rel, node.X, alias, &loopDepth)
-			}
-			if node.Body != nil {
-				inspectNode(t, rel, node.Body, alias, &loopDepth)
-			}
-			loopDepth--
-			return false
-		case *ast.CallExpr:
-			if loopDepth > 0 && isStaticRegexpCompile(node, alias) {
-				pos := fileSet.Position(node.Pos())
-				t.Errorf("%s:%d: constant regexp compile inside a loop; hoist to a package-level var", rel, pos.Line)
-			}
-		}
-		return true
-	})
-}
-
-func inspectNode(t *testing.T, rel string, root ast.Node, alias string, loopDepth *int) {
+func checkStaticRegexpInLoops(t *testing.T, rel string, root ast.Node, alias string, loopDepth int) {
 	t.Helper()
 	ast.Inspect(root, func(n ast.Node) bool {
 		if n == nil {
@@ -97,33 +52,37 @@ func inspectNode(t *testing.T, rel string, root ast.Node, alias string, loopDept
 		}
 		switch node := n.(type) {
 		case *ast.ForStmt:
-			*loopDepth++
+			// Init runs once before the loop begins; Cond, Post, and Body repeat.
 			if node.Init != nil {
-				inspectNode(t, rel, node.Init, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.Init, alias, loopDepth)
 			}
 			if node.Cond != nil {
-				inspectNode(t, rel, node.Cond, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.Cond, alias, loopDepth+1)
 			}
 			if node.Post != nil {
-				inspectNode(t, rel, node.Post, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.Post, alias, loopDepth+1)
 			}
 			if node.Body != nil {
-				inspectNode(t, rel, node.Body, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.Body, alias, loopDepth+1)
 			}
-			*loopDepth--
 			return false
 		case *ast.RangeStmt:
-			*loopDepth++
+			// X is evaluated once before iterating; Key, Value, and Body repeat.
 			if node.X != nil {
-				inspectNode(t, rel, node.X, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.X, alias, loopDepth)
+			}
+			if node.Key != nil {
+				checkStaticRegexpInLoops(t, rel, node.Key, alias, loopDepth+1)
+			}
+			if node.Value != nil {
+				checkStaticRegexpInLoops(t, rel, node.Value, alias, loopDepth+1)
 			}
 			if node.Body != nil {
-				inspectNode(t, rel, node.Body, alias, loopDepth)
+				checkStaticRegexpInLoops(t, rel, node.Body, alias, loopDepth+1)
 			}
-			*loopDepth--
 			return false
 		case *ast.CallExpr:
-			if *loopDepth > 0 && isStaticRegexpCompile(node, alias) {
+			if loopDepth > 0 && isStaticRegexpCompile(node, alias) {
 				pos := fileSet.Position(node.Pos())
 				t.Errorf("%s:%d: constant regexp compile inside a loop; hoist to a package-level var", rel, pos.Line)
 			}

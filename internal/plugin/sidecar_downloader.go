@@ -22,6 +22,7 @@ const (
 type downloaderProgressEntry struct {
 	mu       sync.Mutex
 	closed   bool
+	doneSent bool
 	lastEmit time.Time
 	cb       func(downloader.Progress)
 }
@@ -131,16 +132,21 @@ func (h *downloaderProgressHub) handleRPC(_ context.Context, raw json.RawMessage
 	}
 	now := h.now()
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if entry.closed || entry.cb == nil {
+	if entry.closed || entry.doneSent || entry.cb == nil {
+		entry.mu.Unlock()
 		return map[string]any{"ok": true}, nil
 	}
 	isFinal := progress.Total > 0 && progress.Done >= progress.Total
 	if !entry.lastEmit.IsZero() && !isFinal && h.minInterval > 0 && now.Sub(entry.lastEmit) < h.minInterval {
+		entry.mu.Unlock()
 		return map[string]any{"ok": true}, nil
 	}
 	entry.lastEmit = now
+	if isFinal {
+		entry.doneSent = true
+	}
 	entry.cb(progress)
+	entry.mu.Unlock()
 	return map[string]any{"ok": true}, nil
 }
 

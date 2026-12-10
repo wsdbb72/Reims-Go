@@ -18,6 +18,7 @@ import (
 var ErrProxyDisallowedForRestrictedTarget = errors.New("proxy cannot enforce target IP restrictions")
 
 var (
+	ipv4CurrentNet    = netip.MustParsePrefix("0.0.0.0/8")
 	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
 	benchmarkPrefix   = netip.MustParsePrefix("198.18.0.0/15")
 	testNet1Prefix    = netip.MustParsePrefix("192.0.2.0/24")
@@ -25,13 +26,124 @@ var (
 	testNet3Prefix    = netip.MustParsePrefix("203.0.113.0/24")
 	ietfProtoPrefix   = netip.MustParsePrefix("192.0.0.0/24")
 	ipv4Reserved      = netip.MustParsePrefix("240.0.0.0/4")
+	ipv6SiteLocal     = netip.MustParsePrefix("fec0::/10")
 	ipv6DocPrefix     = netip.MustParsePrefix("2001:db8::/32")
 	ipv6DiscardPrefix = netip.MustParsePrefix("100::/64")
 )
 
+// LoopbackEndpoint pins one explicitly authorized or user-confirmed loopback
+// endpoint (host literal or verified "localhost", exact port, and pinned
+// loopback IP addresses). No other hostname, IP, or port receives exemption.
+type LoopbackEndpoint struct {
+	Host  string
+	Port  string
+	Addrs []netip.Addr
+}
+
+// MatchesHostPort reports whether (host, port) matches this pinned loopback
+// endpoint.
+func (e *LoopbackEndpoint) MatchesHostPort(host, port string) bool {
+	if e == nil || len(e.Addrs) == 0 {
+		return false
+	}
+	if port != e.Port {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addr = addr.Unmap()
+			if eip := net.ParseIP(e.Host); eip != nil {
+				if eAddr, ok := netip.AddrFromSlice(eip); ok {
+					return addr == eAddr.Unmap()
+				}
+			}
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(host), e.Host)
+}
+
+// MatchesURL reports whether u targets this pinned loopback endpoint.
+func (e *LoopbackEndpoint) MatchesURL(u *url.URL) bool {
+	if e == nil || u == nil {
+		return false
+	}
+	return e.MatchesHostPort(u.Hostname(), effectivePort(u))
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// ResolveLoopbackEndpoint builds a pinned LoopbackEndpoint for rawURL when its
+// host is a loopback IP literal or "localhost". For "localhost", it resolves
+// with lookup and verifies every resolved address is loopback. Returns (nil, nil)
+// when rawURL does not target a loopback host.
+func ResolveLoopbackEndpoint(ctx context.Context, rawURL string, lookup LookupHostFunc) (*LoopbackEndpoint, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return nil, nil
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := effectivePort(u)
+	if ip := net.ParseIP(host); ip != nil {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return nil, nil
+		}
+		addr = addr.Unmap()
+		if !addr.IsLoopback() {
+			return nil, nil
+		}
+		return &LoopbackEndpoint{
+			Host:  addr.String(),
+			Port:  port,
+			Addrs: []netip.Addr{addr},
+		}, nil
+	}
+	if host != "localhost" {
+		return nil, nil
+	}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ips, err := lookup(resolveCtx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve loopback host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("resolve loopback host %q: no addresses returned", host)
+	}
+	addrs := make([]netip.Addr, 0, len(ips))
+	for _, ipAddr := range ips {
+		addr, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			return nil, fmt.Errorf("loopback host %q resolved to invalid address %v", host, ipAddr.IP)
+		}
+		addr = addr.Unmap()
+		if !addr.IsLoopback() {
+			return nil, fmt.Errorf("loopback host %q resolved to non-loopback address %s", host, addr)
+		}
+		addrs = append(addrs, addr)
+	}
+	return &LoopbackEndpoint{
+		Host:  "localhost",
+		Port:  port,
+		Addrs: addrs,
+	}, nil
+}
+
 // IsDisallowedPublicIP reports whether ip targets a non-public, internal,
-// loopback, link-local, multicast, unspecified, CGNAT, or reserved address
-// (including IPv4-mapped IPv6 forms such as ::ffff:127.0.0.1).
+// loopback, link-local, site-local, multicast, unspecified, CGNAT, current-
+// network (0.0.0.0/8), or reserved address (including IPv4-mapped IPv6 forms
+// such as ::ffff:127.0.0.1).
 func IsDisallowedPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -49,7 +161,8 @@ func IsDisallowedPublicIP(ip net.IP) bool {
 		return true
 	}
 	if addr.Is4() {
-		return cgnatPrefix.Contains(addr) ||
+		return ipv4CurrentNet.Contains(addr) ||
+			cgnatPrefix.Contains(addr) ||
 			benchmarkPrefix.Contains(addr) ||
 			testNet1Prefix.Contains(addr) ||
 			testNet2Prefix.Contains(addr) ||
@@ -57,40 +170,67 @@ func IsDisallowedPublicIP(ip net.IP) bool {
 			ietfProtoPrefix.Contains(addr) ||
 			ipv4Reserved.Contains(addr)
 	}
-	return ipv6DocPrefix.Contains(addr) || ipv6DiscardPrefix.Contains(addr)
+	return ipv6SiteLocal.Contains(addr) ||
+		ipv6DocPrefix.Contains(addr) ||
+		ipv6DiscardPrefix.Contains(addr)
 }
 
 // LookupHostFunc resolves hostnames to IP addresses for SafeDialContext.
 type LookupHostFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
 
-// SafeDialContext returns a DialContext that resolves the target host and
-// validates every resolved IP at dial time before connecting directly to a
-// validated literal IP, preventing DNS rebinding TOCTOU between redirect/policy
-// checks and TCP connect. When allowLoopback is false, an optional
-// allowedExactAddr ("ip:port" from an explicitly user-confirmed loopback URL)
-// may still be dialed while every other internal/private address is blocked.
-func SafeDialContext(base *net.Dialer, allowLoopback bool, allowedExactAddr string, lookup LookupHostFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if base == nil {
-		base = &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
+// SafeDialContext returns a DialContext that shares one overall deadline across
+// DNS resolution and candidate IP dials, validates every resolved IP at dial
+// time, and dials validated literal IPs directly to prevent DNS rebinding
+// TOCTOU. When allowedLoopback is non-nil, only that exact pinned loopback
+// host:port may dial its pinned loopback addresses; every other host, IP, or
+// port must resolve exclusively to public IPs.
+func SafeDialContext(base *net.Dialer, allowedLoopback *LoopbackEndpoint, lookup LookupHostFunc) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	totalTimeout := 20 * time.Second
+	keepAlive := 30 * time.Second
+	if base != nil {
+		if base.Timeout > 0 {
+			totalTimeout = base.Timeout
+		}
+		if base.KeepAlive != 0 {
+			keepAlive = base.KeepAlive
+		}
 	}
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
+	// Use a dialer with no per-attempt Timeout so dialCtx enforces one shared
+	// deadline across DNS lookup and all candidate address dials.
+	stepDialer := &net.Dialer{KeepAlive: keepAlive}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
-		exactAllowed := func(ip net.IP) bool {
-			return allowedExactAddr != "" && net.JoinHostPort(ip.String(), port) == allowedExactAddr
+		dialCtx, cancel := context.WithTimeout(ctx, totalTimeout)
+		defer cancel()
+
+		if allowedLoopback != nil && allowedLoopback.MatchesHostPort(host, port) {
+			var lastErr error
+			for _, pinned := range allowedLoopback.Addrs {
+				conn, dialErr := stepDialer.DialContext(dialCtx, network, net.JoinHostPort(pinned.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+				if dialCtx.Err() != nil {
+					return nil, dialCtx.Err()
+				}
+			}
+			return nil, lastErr
 		}
+
 		if ip := net.ParseIP(host); ip != nil {
-			if !allowLoopback && !exactAllowed(ip) && IsDisallowedPublicIP(ip) {
+			if IsDisallowedPublicIP(ip) {
 				return nil, fmt.Errorf("connection to internal address %s is not allowed", ip)
 			}
-			return base.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			return stepDialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
 		}
-		ips, err := lookup(ctx, host)
+		ips, err := lookup(dialCtx, host)
 		if err != nil {
 			return nil, fmt.Errorf("resolve host %q: %w", host, err)
 		}
@@ -98,41 +238,36 @@ func SafeDialContext(base *net.Dialer, allowLoopback bool, allowedExactAddr stri
 			return nil, fmt.Errorf("resolve host %q: no addresses returned", host)
 		}
 		for _, ipAddr := range ips {
-			if !allowLoopback && !exactAllowed(ipAddr.IP) && IsDisallowedPublicIP(ipAddr.IP) {
+			if IsDisallowedPublicIP(ipAddr.IP) {
 				return nil, fmt.Errorf("connection to internal address %s (%s) is not allowed", ipAddr.IP, host)
 			}
 		}
 		var lastErr error
 		for _, ipAddr := range ips {
-			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			conn, dialErr := stepDialer.DialContext(dialCtx, network, net.JoinHostPort(ipAddr.IP.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
 			lastErr = dialErr
+			if dialCtx.Err() != nil {
+				return nil, dialCtx.Err()
+			}
 		}
 		return nil, lastErr
 	}
 }
 
 // SafeTransport returns an http.Transport that enforces dial-time public IP
-// validation when allowLoopback is false. If a proxy would be used for a
-// restricted request, the request fails closed because an upstream proxy
-// resolves DNS independently and bypasses local dial-time IP checks.
-func SafeTransport(connectTimeout time.Duration, allowLoopback bool) *http.Transport {
-	return safeTransportWith(connectTimeout, allowLoopback, "", ProxyFromEnvOrSystem, nil)
-}
-
-// SafeTransportAllowingExactLoopback is like SafeTransport(connectTimeout, false)
-// except it allows dialing one explicitly user-confirmed loopback "ip:port"
-// while still blocking all other internal/private addresses and redirects.
-func SafeTransportAllowingExactLoopback(connectTimeout time.Duration, allowedExactAddr string) *http.Transport {
-	return safeTransportWith(connectTimeout, false, allowedExactAddr, ProxyFromEnvOrSystem, nil)
+// validation and fails closed when a proxy would handle a restricted target.
+// If allowedLoopback is non-nil, only that pinned loopback endpoint bypasses
+// the proxy and internal-IP restriction.
+func SafeTransport(connectTimeout time.Duration, allowedLoopback *LoopbackEndpoint) *http.Transport {
+	return safeTransportWith(connectTimeout, allowedLoopback, ProxyFromEnvOrSystem, nil)
 }
 
 func safeTransportWith(
 	connectTimeout time.Duration,
-	allowLoopback bool,
-	allowedExactAddr string,
+	allowedLoopback *LoopbackEndpoint,
 	proxyFn func(*http.Request) (*url.URL, error),
 	lookup LookupHostFunc,
 ) *http.Transport {
@@ -148,36 +283,22 @@ func safeTransportWith(
 			tr.ResponseHeaderTimeout = connectTimeout * 2
 		}
 	}
-	tr.DialContext = SafeDialContext(dialer, allowLoopback, allowedExactAddr, lookup)
+	tr.DialContext = SafeDialContext(dialer, allowedLoopback, lookup)
 	if proxyFn == nil {
 		proxyFn = ProxyFromEnvOrSystem
 	}
-	if allowLoopback {
-		tr.Proxy = proxyFn
-	} else {
-		tr.Proxy = func(req *http.Request) (*url.URL, error) {
-			if allowedExactAddr != "" && req != nil && req.URL != nil {
-				port := req.URL.Port()
-				if port == "" {
-					if strings.EqualFold(req.URL.Scheme, "https") {
-						port = "443"
-					} else {
-						port = "80"
-					}
-				}
-				if ip := net.ParseIP(req.URL.Hostname()); ip != nil && net.JoinHostPort(ip.String(), port) == allowedExactAddr {
-					return nil, nil
-				}
-			}
-			u, err := proxyFn(req)
-			if err != nil {
-				return nil, err
-			}
-			if u != nil && strings.TrimSpace(u.Host) != "" {
-				return nil, fmt.Errorf("%w (%s)", ErrProxyDisallowedForRestrictedTarget, u.Host)
-			}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if allowedLoopback != nil && req != nil && allowedLoopback.MatchesURL(req.URL) {
 			return nil, nil
 		}
+		u, err := proxyFn(req)
+		if err != nil {
+			return nil, err
+		}
+		if u != nil && strings.TrimSpace(u.Host) != "" {
+			return nil, fmt.Errorf("%w (%s)", ErrProxyDisallowedForRestrictedTarget, u.Host)
+		}
+		return nil, nil
 	}
 	return tr
 }

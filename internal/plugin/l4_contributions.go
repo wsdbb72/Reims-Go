@@ -55,3 +55,17 @@ func (r *Registry) HasActiveL4Surface(pluginID string) bool {
 	}
 	return false
 }
+
+// AuthSnapshot returns a read-only snapshot of pluginID's authorization fields
+// (state, source, approval status, declared and approved permissions) under a
+// single read lock without invoking the in-use probe (which may RPC back into
+// a starting Sidecar and deadlock on startMu).
+func (r *Registry) AuthSnapshot(pluginID string) (PluginInfo, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[pluginID]
+	if !ok {
+		return PluginInfo{}, false
+	}
+	return r.entryToInfoLocked(e), true
+}

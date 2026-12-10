@@ -37,7 +37,7 @@ func panelNetFetch(mgr *plugin.Manager, pluginID string, params map[string]any) 
 	// dial-time public IP validation, and fail-closed proxy enforcement rather
 	// than routing them through a GitHub file mirror.
 	client := &http.Client{
-		Transport: netproxy.SafeTransport(0, false),
+		Transport: netproxy.SafeTransport(0, nil),
 		Timeout:   30 * time.Second,
 	}
 	return panelNetFetchWithClient(mgr, pluginID, params, client)
