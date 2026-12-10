@@ -15,6 +15,7 @@ import (
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/host"
 	rt "github.com/Nwflower/reims-go/internal/runtime"
+	"github.com/Nwflower/reims-go/pkg/atomicfile"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -118,7 +119,7 @@ func relocateDeferredVMs(path string, move func(string) string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, raw, 0o600)
+	return atomicfile.Write(path, raw, 0o600)
 }
 
 func (tools *relocationTools) prepareVM(ctx context.Context, name, oldDir, dir string, copied bool, move func(string) string) error {

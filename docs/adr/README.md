@@ -7,6 +7,7 @@
 | 编号 | 决策 | 取代 |
 | --- | --- | --- |
 | [D1](D1-adr-and-file-stop-line.md) | 架构决策门槛与 750 行文件停机线 |  |
+| [D5](D5-public-zero-dep-primitives.md) | 零业务依赖基础原语的公开包边界 |  |
 
 ## 作废的编号
 

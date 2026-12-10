@@ -155,10 +155,6 @@ func TestMacOSDoesNotGainPrivateHostDependencies(t *testing.T) {
 					// Native restore transfer shares the client's validated HTTP cache path.
 					continue
 				}
-				if s.dir() == "internal/macos/applevz" && name == "atomicfile" {
-					// The native backend owns its settings and uses the common safe replacement primitive.
-					continue
-				}
 				found[name] = append(found[name], s.rel)
 			}
 		}

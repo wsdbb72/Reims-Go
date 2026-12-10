@@ -10,6 +10,7 @@ import (
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
+	"github.com/Nwflower/reims-go/pkg/atomicfile"
 	"github.com/pelletier/go-toml/v2"
 )
 
@@ -127,7 +128,7 @@ func relocateRegisteredVMsInDir(registryDir, dataRoot, previousDataRoot string) 
 	if err != nil {
 		return 0, fmt.Errorf("encode %s: %w", path, err)
 	}
-	if err := writeFileAtomic(path, encoded, 0o644); err != nil {
+	if err := atomicfile.Write(path, encoded, 0o644); err != nil {
 		return 0, fmt.Errorf("write %s: %w", path, err)
 	}
 	return updated, nil

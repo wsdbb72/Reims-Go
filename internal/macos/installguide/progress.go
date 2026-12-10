@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Nwflower/reims-go/internal/config"
+	"github.com/Nwflower/reims-go/pkg/atomicfile"
 )
 
 const progressFile = ".reims-go-install-guide.json"
@@ -182,18 +183,5 @@ func (g Guide) save(step page, restartFrom uint32) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(g.dir, ".install-guide-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(b)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return atomicfile.Write(path, b, 0o600)
 }

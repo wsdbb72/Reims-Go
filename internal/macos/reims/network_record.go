@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Nwflower/reims-go/pkg/atomicfile"
 )
 
 // NetworkRecordFile 保存该虚拟机的声明式网络意图（模式 + 出口）与事务恢复记录，仅位于 VM 目录，不写日志。
@@ -64,34 +66,7 @@ func SaveNetworkRecord(dir string, record NetworkRecord) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dir, NetworkRecordFile), raw, 0o600)
-}
-
-// writeFileAtomic replaces path via a same-directory temp file and rename.
-// Package reims cannot import internal/atomicfile (see archtest macosHostImports).
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicfile.Write(filepath.Join(dir, NetworkRecordFile), raw, 0o600)
 }
 
 // RemoveNetworkRecord 删除网络记录文件（不存在视为成功）。

@@ -14,6 +14,9 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/Nwflower/reims-go/pkg/atomicfile"
 )
 
 func isSafeAssetFilename(name string) bool {
@@ -322,6 +325,8 @@ func ImportOfflineBundle(zipPath, dataDir, expectedSHA256 string) (string, error
 	if err := os.MkdirAll(ocrDir, 0o755); err != nil {
 		return "", err
 	}
+	unlockDir := lockRapidOCRDir(ocrDir)
+	defer unlockDir()
 	entries, err := os.ReadDir(stageDir)
 	if err != nil {
 		return "", err
@@ -369,6 +374,41 @@ func loadRapidOCRManifest(dir string) (rapidOCRManifest, error) {
 	return m, nil
 }
 
+type ocrDirLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	ocrDirLocksMu sync.Mutex
+	ocrDirLocks   = map[string]*ocrDirLockEntry{}
+)
+
+// lockRapidOCRDir serializes manifest read-modify-write and offline bundle
+// commits per normalized OCR directory, reclaiming entries once idle.
+func lockRapidOCRDir(dir string) func() {
+	key := strings.ToLower(filepath.Clean(dir))
+	ocrDirLocksMu.Lock()
+	entry := ocrDirLocks[key]
+	if entry == nil {
+		entry = &ocrDirLockEntry{}
+		ocrDirLocks[key] = entry
+	}
+	entry.refs++
+	ocrDirLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		ocrDirLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && ocrDirLocks[key] == entry {
+			delete(ocrDirLocks, key)
+		}
+		ocrDirLocksMu.Unlock()
+	}
+}
+
 func writeRapidOCRManifest(dir string, files map[string]string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -379,27 +419,15 @@ func writeRapidOCRManifest(dir string, files map[string]string) error {
 			normalized[k] = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
-	raw, err := json.MarshalIndent(rapidOCRManifest{Files: normalized}, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmpPath := filepath.Join(dir, rapidOCRManifestFilename+".tmp")
-	finalPath := filepath.Join(dir, rapidOCRManifestFilename)
-	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
-		return err
-	}
-	_ = os.Remove(finalPath)
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return atomicfile.WriteJSON(filepath.Join(dir, rapidOCRManifestFilename), rapidOCRManifest{Files: normalized}, 0o644)
 }
 
 func recordRapidOCRManifestEntry(dir, name, sha256Hex string) error {
 	if !isSafeAssetFilename(name) || strings.TrimSpace(sha256Hex) == "" {
 		return nil
 	}
+	unlock := lockRapidOCRDir(dir)
+	defer unlock()
 	m, err := loadRapidOCRManifest(dir)
 	if err != nil || m.Files == nil {
 		m.Files = map[string]string{}

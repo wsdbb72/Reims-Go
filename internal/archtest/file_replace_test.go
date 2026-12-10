@@ -11,17 +11,13 @@ import (
 var renameOwners = map[string]bool{
 	"internal/app/guesttools_flow.go":                 true, // file copied into the shared folder
 	"internal/app/ui_health.go":                       true, // log rotation
-	"internal/atomicfile/atomicfile.go":               true,
 	"internal/fetch/fetch.go":                         true, // download
 	"internal/fetch/validated.go":                     true, // validated restore image download
-	"internal/macos/autoinstall/ocr/fetch.go":         true, // download + macOS may not import atomicfile, see macosHostImports
-	"internal/macos/autoinstall/runner/checkpoint.go": true, // macOS may not import atomicfile, see macosHostImports
+	"internal/macos/autoinstall/ocr/fetch.go":         true, // asset renames during download and offline bundle commit
 	"internal/macos/installer/accelerated.go":         true, // download
 	"internal/macos/installer/hfs_image.go":           true, // disk image
 	"internal/macos/installer/oc_cache.go":            true, // download
 	"internal/macos/installer/recovery.go":            true, // download
-	"internal/macos/installguide/progress.go":         true, // macOS may not import atomicfile, see macosHostImports
-	"internal/macos/reims/network_record.go":          true, // same
 	"internal/macos/opencore/image.go":                true, // disk image with rollback
 	"internal/macos/reims/disk_import.go":             true, // disk image with rollback
 	"internal/macos/reims/suspend_fileops_other.go":   true, // state and metadata commit together
@@ -32,6 +28,8 @@ var renameOwners = map[string]bool{
 	"internal/plugin/package_rename_windows.go":       true, // plugin directory
 	"internal/runtime/runtime.go":                     true, // runtime directory
 	"internal/selfupdate/selfupdate.go":               true, // running executable
+	"pkg/atomicfile/retry_other.go":                   true, // atomicfile replacement implementation (D5)
+	"pkg/atomicfile/retry_windows.go":                 true, // atomicfile replacement implementation (D5)
 }
 
 func TestSmallFilesAreReplacedThroughAtomicfile(t *testing.T) {
