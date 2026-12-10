@@ -292,4 +292,22 @@ func TestExtractTarChainedAndForwardSymlinkEscapeRejected(t *testing.T) {
 	if _, _, err := validateRelativeSymlink(root, "sub/link", longTarget, nil); err == nil {
 		t.Fatal("expected validateRelativeSymlink to reject excessive segment traversal")
 	}
+
+	// Mid-stream failure after creating a symlink must clean up all unverified symlinks.
+	abortedDst := t.TempDir()
+	abortedTar := buildTestTarBytes(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "link/../../etc/passwd"})
+		_ = tw.WriteHeader(&tar.Header{Name: "a/b/link", Typeflag: tar.TypeSymlink, Linkname: ".."})
+		_ = tw.WriteHeader(&tar.Header{Name: "trigger.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("x"))
+	})
+	if err := ExtractTar(bytes.NewReader(abortedTar), abortedDst, Options{AllowSymlinks: true, MaxEntries: 2}); err == nil {
+		t.Fatal("expected aborted tar to fail on MaxEntries")
+	}
+	if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "escape")); !os.IsNotExist(err) {
+		t.Fatalf("expected unverified symlink a/b/escape to be cleaned up on early failure, got err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "link")); !os.IsNotExist(err) {
+		t.Fatalf("expected unverified symlink a/b/link to be cleaned up on early failure, got err=%v", err)
+	}
 }

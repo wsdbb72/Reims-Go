@@ -240,6 +240,14 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 	// cannot reference pre-existing files outside this archive.
 	extractedFiles := map[string]os.FileInfo{}
 	symlinks := map[string]string{}
+	symlinksVerified := false
+	defer func() {
+		if !symlinksVerified {
+			for created := range symlinks {
+				_ = root.Remove(filepath.FromSlash(created))
+			}
+		}
+	}()
 
 	var (
 		entryCount        int
@@ -423,11 +431,10 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 
 	// Single linear post-extraction pass over all surviving symlinks catches
 	// self-loops and forward-referencing chains without O(N^2) re-checking.
+	// Any failure before symlinksVerified = true triggers the deferred cleanup
+	// removing all unverified symlinks created by this call.
 	for linkRel, rawTarget := range symlinks {
 		if _, _, rerr := validateRelativeSymlink(root, linkRel, rawTarget, &totalSymlinkSteps); rerr != nil {
-			for created := range symlinks {
-				_ = root.Remove(filepath.FromSlash(created))
-			}
 			return fmt.Errorf("illegal tar symlink chain (%s -> %s): %w", linkRel, rawTarget, rerr)
 		}
 	}
@@ -440,5 +447,6 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 		}
 		return fmt.Errorf("read trailing tar stream: %w", err)
 	}
+	symlinksVerified = true
 	return nil
 }
