@@ -377,6 +377,9 @@ func InstallFromArchive(cfg *config.Config, archivePath string) (*Installed, err
 	if err != nil {
 		return nil, err
 	}
+	if err := archive.VerifyContainedSymlinks(bundleDir); err != nil {
+		return nil, fmt.Errorf("unsafe symlink in runtime bundle: %w", err)
+	}
 	m, err := readManifest(filepath.Join(bundleDir, "manifest.json"))
 	if err != nil {
 		return nil, fmt.Errorf("read manifest.json: %w", err)

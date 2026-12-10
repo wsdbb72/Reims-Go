@@ -120,4 +120,17 @@ func TestGPTAndFAT32RoundTrip(t *testing.T) {
 	if _, err := fs.ClusterChain(3, 4); err == nil {
 		t.Fatal("ClusterChain should fail when FAT entry points to invalid cluster 1")
 	}
+
+	// IsContiguous must inspect the tail cluster and reject free, bad, or looping tails.
+	binary.LittleEndian.PutUint32(disk[fatOff+3*4:], 4)
+	binary.LittleEndian.PutUint32(disk[fatOff+4*4:], 0x0fffffff)
+	if !fs.IsContiguous(3, 2*512) {
+		t.Fatal("expected valid 2-cluster EOC-terminated chain to be contiguous")
+	}
+	for _, badTail := range []uint32{0, 1, 3, 4, 0x0ffffff7} {
+		binary.LittleEndian.PutUint32(disk[fatOff+4*4:], badTail)
+		if fs.IsContiguous(3, 2*512) {
+			t.Fatalf("IsContiguous unexpectedly accepted corrupt tail %#x", badTail)
+		}
+	}
 }

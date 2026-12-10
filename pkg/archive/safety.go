@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -82,8 +83,8 @@ func mkdirAllNoSymlink(root *os.Root, dirRel, entryName string) error {
 		native := filepath.FromSlash(cur)
 		info, err := root.Lstat(native)
 		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("illegal archive path (symlink parent): %s", entryName)
+			if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				return fmt.Errorf("illegal archive path (symlink or reparse parent): %s", entryName)
 			}
 			if !info.IsDir() {
 				return fmt.Errorf("illegal archive path (non-directory parent): %s", entryName)
@@ -120,8 +121,8 @@ func verifyExtractedRegularFile(root *os.Root, rel string, extracted map[string]
 		if err != nil {
 			return nil, err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("symlink component in target path")
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return nil, errors.New("symlink or reparse component in target path")
 		}
 	}
 	info, err := root.Lstat(filepath.FromSlash(rel))
@@ -242,9 +243,80 @@ func resolveSymlinkSegments(root *os.Root, base []string, segs []string, depth i
 				return nil, err
 			}
 			cur = expanded
+		} else if info.Mode()&os.ModeIrregular != 0 || (info.Mode()&os.ModeType != 0 && !info.IsDir()) {
+			// Reject Windows directory junctions / mount points (reported as ModeIrregular)
+			// and any special device/FIFO/socket file along a symlink target path.
+			return nil, errors.New("unsupported reparse point or irregular file in symlink target")
 		}
 	}
 	return cur, nil
+}
+
+// removeExistingTarget removes any existing entry at rel inside root and
+// returns its pre-removal os.FileInfo so callers can unregister tracked
+// identities even on case-insensitive filesystems. Removal errors are
+// propagated instead of silently ignored.
+func removeExistingTarget(root *os.Root, rel string) (os.FileInfo, error) {
+	native := filepath.FromSlash(rel)
+	info, err := root.Lstat(native)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := root.Remove(native); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// VerifyContainedSymlinks walks dir (without following symlinks) and verifies
+// that no directory junction / irregular reparse point exists and that every
+// symlink resolves strictly within dir. Callers moving an inner subdirectory
+// out of a wider extraction staging root must call this on the moved directory
+// before publishing it.
+func VerifyContainedSymlinks(dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open verification root: %w", err)
+	}
+	defer root.Close()
+	var totalExpansions int
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == dir {
+			return nil
+		}
+		relNative, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relNative)
+		info, err := root.Lstat(relNative)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeIrregular != 0 {
+			return fmt.Errorf("unsupported reparse point %s", rel)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := root.Readlink(relNative)
+			if err != nil {
+				return err
+			}
+			normTarget := target
+			if runtime.GOOS == "windows" {
+				normTarget = strings.ReplaceAll(target, "\\", "/")
+			}
+			if _, _, err := validateRelativeSymlink(root, rel, normTarget, &totalExpansions); err != nil {
+				return fmt.Errorf("symlink %s -> %s escapes root: %w", rel, target, err)
+			}
+		}
+		return nil
+	})
 }
 
 func writeBoundedFile(root *os.Root, rel string, r io.Reader, mode os.FileMode, maxFileBytes, remainingTotal int64, computeHash bool) (int64, string, error) {
@@ -258,16 +330,10 @@ func writeBoundedFile(root *os.Root, rel string, r io.Reader, mode os.FileMode, 
 		cappedByTotal = true
 	}
 	native := filepath.FromSlash(rel)
-	if info, err := root.Lstat(native); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-			if err := root.Remove(native); err != nil {
-				return 0, "", err
-			}
-		} else {
-			_ = root.Remove(native)
-		}
+	if _, err := removeExistingTarget(root, rel); err != nil {
+		return 0, "", err
 	}
-	out, err := root.OpenFile(native, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := root.OpenFile(native, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 	if err != nil {
 		return 0, "", err
 	}

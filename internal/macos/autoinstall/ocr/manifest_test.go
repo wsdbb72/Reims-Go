@@ -1,6 +1,8 @@
 package ocr
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -122,5 +124,35 @@ func TestPublishRapidOCRAssetRefusesToReplaceExistingDirectory(t *testing.T) {
 	}
 	if got, err := os.ReadFile(keepFile); err != nil || string(got) != "precious" {
 		t.Fatalf("existing directory contents disturbed: (%q, %v)", string(got), err)
+	}
+}
+
+type failingPartDownloader struct{}
+
+func (failingPartDownloader) DownloadAndWait(_ context.Context, opts DownloadOptions) (string, error) {
+	// Simulate internal/fetch writing a partial download file before timing out.
+	_ = os.WriteFile(opts.Dest+".part", []byte("partial-data"), 0o644)
+	return "", errors.New("simulated mirror timeout")
+}
+
+func TestFetchAssetWithFallbackCleansUpPartFilesOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	spec := AssetSpec{
+		Name:   "model.onnx",
+		SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Mirrors: []string{
+			"https://mirror1.example.test/model.onnx",
+			"https://mirror2.example.test/model.onnx",
+		},
+	}
+	if _, err := FetchAssetWithFallback(context.Background(), failingPartDownloader{}, dir, spec, ""); err == nil {
+		t.Fatal("expected FetchAssetWithFallback to fail when all mirrors time out")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero leftover partial/temp files in %s, got %d entries", dir, len(entries))
 	}
 }

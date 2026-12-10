@@ -241,13 +241,14 @@ func (f *FAT32) ReadChain(start uint32, exactBytes int64) ([]byte, error) {
 }
 
 // IsContiguous reports whether a file of byteSize starting at first occupies
-// consecutive valid clusters with no fragmentation.
+// consecutive valid clusters with no fragmentation and terminates cleanly at EOC.
 func (f *FAT32) IsContiguous(first uint32, byteSize int64) bool {
 	if !f.validCluster(first) || byteSize <= 0 {
 		return false
 	}
 	needClusters := (byteSize + int64(f.ClusterSize) - 1) / int64(f.ClusterSize)
-	if uint64(first)+uint64(needClusters)-1 > uint64(f.MaxCluster) {
+	maxValid := min(f.MaxCluster, MaxFAT32DataCluster)
+	if uint64(first)+uint64(needClusters)-1 > uint64(maxValid) {
 		return false
 	}
 	cur := first
@@ -259,8 +260,16 @@ func (f *FAT32) IsContiguous(first uint32, byteSize int64) bool {
 		if err != nil {
 			return false
 		}
-		if i+1 < needClusters && (next < 2 || next >= FATEOC) {
-			return false
+		if i+1 < needClusters {
+			if next != cur+1 || !f.validCluster(next) {
+				return false
+			}
+		} else {
+			// The final required cluster must terminate cleanly at EOC; reject
+			// free (0), reserved (1, 0x0ffffff0..6), bad (0x0ffffff7), or looping tails.
+			if next < FATEOC {
+				return false
+			}
 		}
 		cur = next
 	}

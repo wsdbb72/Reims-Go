@@ -2,7 +2,9 @@ package winui
 
 import (
 	"math"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestScaleAndClampAndColorRef(t *testing.T) {
@@ -54,5 +56,23 @@ func TestWrapUTF16Rules(t *testing.T) {
 	cjk := wrapUTF16("测试文本。", 40, WrapOptions{AvoidOpeningPunctAtEnd: true}, fit10)
 	if len(cjk) != 2 || cjk[0] != "测试文" || cjk[1] != "本。" {
 		t.Fatalf("CJK kinsoku wrap = %#v", cjk)
+	}
+
+	// Multiple short paragraphs must still honor MaxLines and append Ellipsis.
+	multi := wrapUTF16("one\ntwo\nthree\nfour", 200, WrapOptions{MaxLines: 2, Ellipsis: "…"}, fit10)
+	if len(multi) != 2 || multi[0] != "one" || multi[1] != "two…" {
+		t.Fatalf("multi-paragraph MaxLines wrap = %#v", multi)
+	}
+
+	// Closing punctuation pullback after a supplementary-plane emoji (UTF-16
+	// surrogate pair) must never split the surrogate pair into U+FFFD.
+	surrogate := wrapUTF16("A😀）", 30, WrapOptions{}, fit10)
+	for _, line := range surrogate {
+		if strings.ContainsRune(line, utf8.RuneError) {
+			t.Fatalf("surrogate pair was split into U+FFFD in %#v", surrogate)
+		}
+	}
+	if len(surrogate) != 2 || surrogate[0] != "A" || surrogate[1] != "😀）" {
+		t.Fatalf("surrogate + closing punct wrap = %#v", surrogate)
 	}
 }

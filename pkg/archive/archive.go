@@ -79,15 +79,26 @@ func (o Options) normalized() Options {
 }
 
 // ExtractZip extracts a .zip archive into destDir confined by an os.Root
-// directory handle, enforcing traversal checks, Windows reserved-name checks,
-// symlink rejection, and entry/byte budgets.
+// directory handle, enforcing central-directory pre-checks, traversal checks,
+// Windows reserved-name checks, symlink rejection, and entry/byte budgets.
 func ExtractZip(archivePath, destDir string, opts Options) error {
 	opts = opts.normalized()
-	zr, err := zip.OpenReader(archivePath)
+	af, err := os.Open(archivePath)
 	if err != nil {
 		return fmt.Errorf("open zip archive: %w", err)
 	}
-	defer zr.Close()
+	defer af.Close()
+	astat, err := af.Stat()
+	if err != nil {
+		return fmt.Errorf("stat zip archive: %w", err)
+	}
+	if err := checkZipCentralDirBudget(af, astat.Size(), opts.MaxEntries); err != nil {
+		return err
+	}
+	zr, err := zip.NewReader(af, astat.Size())
+	if err != nil {
+		return fmt.Errorf("open zip archive: %w", err)
+	}
 
 	if len(zr.File) > opts.MaxEntries {
 		return fmt.Errorf("zip archive exceeds maximum entry count (%d)", opts.MaxEntries)
@@ -215,9 +226,62 @@ func (d *decodeBudgetReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type trackedSymlink struct {
+	rel       string
+	rawTarget string
+	info      os.FileInfo
+}
+
+func cleanupTrackedSymlinks(root *os.Root, symlinks []*trackedSymlink) []error {
+	var cleanupErrs []error
+	for _, ts := range symlinks {
+		native := filepath.FromSlash(ts.rel)
+		st, err := root.Lstat(native)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup stat symlink %s: %w", ts.rel, err))
+			continue
+		}
+		// Never delete a path if its filesystem identity no longer matches
+		// the symlink created by this extraction (e.g. case-insensitive overwrite).
+		if ts.info != nil && !os.SameFile(ts.info, st) {
+			continue
+		}
+		if rmErr := root.Remove(native); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("cleanup remove symlink %s: %w", ts.rel, rmErr))
+		}
+	}
+	return cleanupErrs
+}
+
+func unregisterTrackedSymlink(symlinks []*trackedSymlink, rel string, removedInfo os.FileInfo) []*trackedSymlink {
+	kept := symlinks[:0]
+	for _, ts := range symlinks {
+		if ts.rel == rel || (removedInfo != nil && ts.info != nil && os.SameFile(ts.info, removedInfo)) {
+			continue
+		}
+		kept = append(kept, ts)
+	}
+	return kept
+}
+
+func unregisterTrackedFile(extractedFiles map[string]os.FileInfo, rel string, removedInfo os.FileInfo) {
+	delete(extractedFiles, rel)
+	if removedInfo == nil {
+		return
+	}
+	for k, info := range extractedFiles {
+		if os.SameFile(info, removedInfo) {
+			delete(extractedFiles, k)
+		}
+	}
+}
+
 // ExtractTar extracts an uncompressed tar stream (callers wrap gzip/zstd/etc.
 // codecs externally) into destDir confined by an os.Root directory handle.
-func ExtractTar(r io.Reader, destDir string, opts Options) error {
+func ExtractTar(r io.Reader, destDir string, opts Options) (retErr error) {
 	if r == nil {
 		return errors.New("tar reader is nil")
 	}
@@ -233,46 +297,59 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 	cleanDest := filepath.Clean(destDir)
 
 	budget := &decodeBudgetReader{r: r, remaining: opts.MaxDecodedBytes}
-	tr := tar.NewReader(budget)
+	hdrCounter := newTarPhysicalHeaderCounter(budget, opts.MaxEntries)
+	tr := tar.NewReader(hdrCounter)
 
 	// Track regular files written by this extraction invocation (and their
 	// os.FileInfo identity) so hardlinks and Windows symlink copy fallbacks
 	// cannot reference pre-existing files outside this archive.
 	extractedFiles := map[string]os.FileInfo{}
-	symlinks := map[string]string{}
+	var symlinks []*trackedSymlink
 	symlinksVerified := false
+
 	defer func() {
-		if !symlinksVerified {
-			for created := range symlinks {
-				_ = root.Remove(filepath.FromSlash(created))
-			}
+		if symlinksVerified {
+			return
+		}
+		if cleanupErrs := cleanupTrackedSymlinks(root, symlinks); len(cleanupErrs) > 0 {
+			retErr = errors.Join(append([]error{retErr}, cleanupErrs...)...)
 		}
 	}()
 
 	var (
-		entryCount        int
 		fileCount         int
 		totalWritten      int64
 		totalSymlinkSteps int
 	)
+	firstHeader := true
 	for {
+		if !firstHeader {
+			// Drain any unread bytes of the previous entry (e.g. skipped by Filter)
+			// before arming the physical header counter for the next header block.
+			if _, err := io.Copy(io.Discard, tr); err != nil {
+				if budget.exceeded {
+					return errors.New("tar archive exceeds maximum decoded byte budget")
+				}
+				return fmt.Errorf("skip tar entry payload: %w", err)
+			}
+			hdrCounter.armNextHeader()
+		}
+		firstHeader = false
+
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if hdrCounter.exceeded {
+				return fmt.Errorf("tar archive exceeds maximum entry count (%d)", opts.MaxEntries)
+			}
 			if budget.exceeded {
 				return errors.New("tar archive exceeds maximum decoded byte budget")
 			}
 			return fmt.Errorf("read tar entry: %w", err)
 		}
 
-		// Count every header returned by tar.Reader (including PAX/GNU headers
-		// and directories) against MaxEntries.
-		entryCount++
-		if entryCount > opts.MaxEntries {
-			return fmt.Errorf("tar archive exceeds maximum entry count (%d)", opts.MaxEntries)
-		}
 		switch hdr.Typeflag {
 		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
 			continue
@@ -321,6 +398,13 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 					return err
 				}
 			}
+			removedInfo, err := removeExistingTarget(root, outRel)
+			if err != nil {
+				return fmt.Errorf("replace %s: %w", hdr.Name, err)
+			}
+			symlinks = unregisterTrackedSymlink(symlinks, outRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, outRel, removedInfo)
+
 			mode := opts.FileMode
 			if mode == 0 {
 				mode = (os.FileMode(hdr.Mode) & 0o777) | 0o600
@@ -331,7 +415,6 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				return fmt.Errorf("extract %s: %w", hdr.Name, werr)
 			}
 			totalWritten += n
-			delete(symlinks, outRel)
 			if st, serr := root.Lstat(filepath.FromSlash(outRel)); serr == nil && st.Mode().IsRegular() {
 				extractedFiles[outRel] = st
 			}
@@ -365,9 +448,12 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 					return err
 				}
 			}
-			_ = root.Remove(filepath.FromSlash(cleanRel))
-			delete(symlinks, cleanRel)
-			delete(extractedFiles, cleanRel)
+			removedInfo, err := removeExistingTarget(root, cleanRel)
+			if err != nil {
+				return fmt.Errorf("replace hardlink %s: %w", hdr.Name, err)
+			}
+			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, cleanRel, removedInfo)
 			if err := root.Link(filepath.FromSlash(linkRel), filepath.FromSlash(cleanRel)); err != nil {
 				return fmt.Errorf("create hardlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
 			}
@@ -397,9 +483,12 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 			if err != nil {
 				return fmt.Errorf("illegal tar symlink target %q for %s: %w", hdr.Linkname, hdr.Name, err)
 			}
-			_ = root.Remove(filepath.FromSlash(cleanRel))
-			delete(symlinks, cleanRel)
-			delete(extractedFiles, cleanRel)
+			removedInfo, err := removeExistingTarget(root, cleanRel)
+			if err != nil {
+				return fmt.Errorf("replace symlink %s: %w", hdr.Name, err)
+			}
+			symlinks = unregisterTrackedSymlink(symlinks, cleanRel, removedInfo)
+			unregisterTrackedFile(extractedFiles, cleanRel, removedInfo)
 			if err := root.Symlink(filepath.FromSlash(normLink), filepath.FromSlash(cleanRel)); err != nil {
 				// Windows without Developer Mode or admin rights denies os.Symlink;
 				// fall back to bounded root-confined copying only when the final
@@ -423,7 +512,12 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 				}
 				return fmt.Errorf("create symlink %s -> %s: %w", hdr.Name, hdr.Linkname, err)
 			}
-			symlinks[cleanRel] = normLink
+			linkInfo, lerr := root.Lstat(filepath.FromSlash(cleanRel))
+			if lerr != nil {
+				_ = root.Remove(filepath.FromSlash(cleanRel))
+				return fmt.Errorf("stat created symlink %s: %w", hdr.Name, lerr)
+			}
+			symlinks = append(symlinks, &trackedSymlink{rel: cleanRel, rawTarget: normLink, info: linkInfo})
 		default:
 			return fmt.Errorf("unsupported tar entry type %q for %s", hdr.Typeflag, hdr.Name)
 		}
@@ -433,9 +527,9 @@ func ExtractTar(r io.Reader, destDir string, opts Options) error {
 	// self-loops and forward-referencing chains without O(N^2) re-checking.
 	// Any failure before symlinksVerified = true triggers the deferred cleanup
 	// removing all unverified symlinks created by this call.
-	for linkRel, rawTarget := range symlinks {
-		if _, _, rerr := validateRelativeSymlink(root, linkRel, rawTarget, &totalSymlinkSteps); rerr != nil {
-			return fmt.Errorf("illegal tar symlink chain (%s -> %s): %w", linkRel, rawTarget, rerr)
+	for _, ts := range symlinks {
+		if _, _, rerr := validateRelativeSymlink(root, ts.rel, ts.rawTarget, &totalSymlinkSteps); rerr != nil {
+			return fmt.Errorf("illegal tar symlink chain (%s -> %s): %w", ts.rel, ts.rawTarget, rerr)
 		}
 	}
 

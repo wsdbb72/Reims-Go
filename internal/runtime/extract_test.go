@@ -232,3 +232,45 @@ func TestExtractTarZstHardlinkWithinDest(t *testing.T) {
 		t.Fatalf("hardlink content = %q, want hello", string(got))
 	}
 }
+
+func TestInstallFromArchiveRejectsSymlinkEscapingWrappedBundleDir(t *testing.T) {
+	if os.Symlink("target", filepath.Join(t.TempDir(), "probe")) != nil {
+		t.Skip("OS denies symlink creation in this environment")
+	}
+	dataRoot := t.TempDir()
+	cfg := &config.Config{DataRoot: dataRoot}
+
+	ctlBody := "fake-reims-ctl-binary"
+	m := Manifest{
+		SchemaVersion: 2,
+		Name:          "reims-runtime-win-x64",
+		Commit:        "badlink1",
+		BuiltAt:       "2026-12-01T00:00:00Z",
+		SHA256: map[string]string{
+			"bin/reims-ctl.exe": sha256Hex(ctlBody),
+		},
+	}
+	manifestBytes, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink wrapper/bin/escape -> ../../sibling stays inside staging tmpDir
+	// during extraction, but escapes bundleDir (wrapper/) once wrapper/ is moved
+	// to finalDir. VerifyContainedSymlinks(bundleDir) must reject it.
+	archivePath := filepath.Join(t.TempDir(), "wrapped-escape.tar.zst")
+	writeTestTarZst(t, archivePath, []tarEntry{
+		{name: "sibling.txt", body: "outside-bundle"},
+		{name: "wrapper/", typeflag: tar.TypeDir},
+		{name: "wrapper/manifest.json", body: string(manifestBytes), mode: 0o444},
+		{name: "wrapper/bin/reims-ctl.exe", body: ctlBody, mode: 0o755},
+		{name: "wrapper/bin/escape", typeflag: tar.TypeSymlink, linkname: "../../sibling.txt"},
+	})
+
+	if _, err := InstallFromArchive(cfg, archivePath); err == nil || !strings.Contains(err.Error(), "unsafe symlink") {
+		t.Fatalf("expected wrapped bundle symlink escape to fail before publish, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.RuntimesDir(), "badlink1")); !os.IsNotExist(err) {
+		t.Fatalf("expected bad runtime not to be published, got stat err=%v", err)
+	}
+}

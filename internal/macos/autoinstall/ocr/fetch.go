@@ -187,12 +187,13 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		tmpF, err := os.CreateTemp(destDir, "."+spec.Name+".*.dl")
+		// Isolate each attempt in its own same-volume temp directory so timeouts,
+		// cancellations, or hash mismatches never accumulate orphaned .part/.aria2 files.
+		attemptDir, err := os.MkdirTemp(destDir, "."+spec.Name+".attempt-*")
 		if err != nil {
 			return "", err
 		}
-		partDest := tmpF.Name()
-		_ = tmpF.Close()
+		partDest := filepath.Join(attemptDir, spec.Name)
 		gotPath, err := dl.DownloadAndWait(ctx, DownloadOptions{
 			URL:               cand.url,
 			SHA256:            wantHash,
@@ -204,7 +205,7 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 			AllowCustomMirror: cand.custom,
 		})
 		if err != nil {
-			_ = os.Remove(partDest)
+			_ = os.RemoveAll(attemptDir)
 			errs = append(errs, fmt.Sprintf("%s: %v", cand.url, err))
 			continue
 		}
@@ -213,13 +214,20 @@ func FetchAssetWithFallback(ctx context.Context, dl HostDownloader, destDir stri
 		}
 		ok, actual := VerifyFileSHA256(gotPath, wantHash)
 		if !ok {
-			_ = os.Remove(gotPath)
+			if gotPath != partDest {
+				_ = os.Remove(gotPath)
+			}
+			_ = os.RemoveAll(attemptDir)
 			errs = append(errs, fmt.Sprintf("%s: sha256 mismatch (got %s, want %s)", cand.url, actual, wantHash))
 			continue
 		}
-		if err := publishRapidOCRAsset(destDir, spec.Name, gotPath, wantHash); err != nil {
-			_ = os.Remove(gotPath)
-			return "", err
+		pubErr := publishRapidOCRAsset(destDir, spec.Name, gotPath, wantHash)
+		_ = os.RemoveAll(attemptDir)
+		if pubErr != nil {
+			if gotPath != partDest {
+				_ = os.Remove(gotPath)
+			}
+			return "", pubErr
 		}
 		return finalDest, nil
 	}

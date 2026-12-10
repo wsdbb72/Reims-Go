@@ -5,9 +5,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -295,19 +298,129 @@ func TestExtractTarChainedAndForwardSymlinkEscapeRejected(t *testing.T) {
 
 	// Mid-stream failure after creating a symlink must clean up all unverified symlinks.
 	abortedDst := t.TempDir()
-	abortedTar := buildTestTarBytes(t, func(tw *tar.Writer) {
-		_ = tw.WriteHeader(&tar.Header{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "link/../../etc/passwd"})
-		_ = tw.WriteHeader(&tar.Header{Name: "a/b/link", Typeflag: tar.TypeSymlink, Linkname: ".."})
-		_ = tw.WriteHeader(&tar.Header{Name: "trigger.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
-		_, _ = tw.Write([]byte("x"))
+	canSymlink := os.Symlink("target", filepath.Join(t.TempDir(), "probe")) == nil
+	if canSymlink {
+		abortedTar := buildTestTarBytes(t, func(tw *tar.Writer) {
+			_ = tw.WriteHeader(&tar.Header{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "link/../../etc/passwd"})
+			_ = tw.WriteHeader(&tar.Header{Name: "a/b/link", Typeflag: tar.TypeSymlink, Linkname: ".."})
+			_ = tw.WriteHeader(&tar.Header{Name: "trigger.txt", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+			_, _ = tw.Write([]byte("x"))
+		})
+		err := ExtractTar(bytes.NewReader(abortedTar), abortedDst, Options{AllowSymlinks: true, MaxEntries: 2})
+		if err == nil || !strings.Contains(err.Error(), "maximum entry count") {
+			t.Fatalf("expected aborted tar to fail on MaxEntries, got: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "escape")); !os.IsNotExist(err) {
+			t.Fatalf("expected unverified symlink a/b/escape to be cleaned up on early failure, got err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "link")); !os.IsNotExist(err) {
+			t.Fatalf("expected unverified symlink a/b/link to be cleaned up on early failure, got err=%v", err)
+		}
+	}
+}
+
+func TestExtractTarPhysicalPAXHeadersCountAgainstMaxEntries(t *testing.T) {
+	// Write 3 physical PAX headers (via PAXRecords) plus 1 regular file = 4 physical headers;
+	// even though tar.Reader.Next() returns only 1 entry, MaxEntries=2 must reject it.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	_ = tw.WriteHeader(&tar.Header{
+		Name:       "a.txt",
+		Mode:       0o644,
+		Size:       1,
+		Typeflag:   tar.TypeReg,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"comment": "pax-1"},
 	})
-	if err := ExtractTar(bytes.NewReader(abortedTar), abortedDst, Options{AllowSymlinks: true, MaxEntries: 2}); err == nil {
-		t.Fatal("expected aborted tar to fail on MaxEntries")
+	_, _ = tw.Write([]byte("1"))
+	_ = tw.WriteHeader(&tar.Header{
+		Name:       "b.txt",
+		Mode:       0o644,
+		Size:       1,
+		Typeflag:   tar.TypeReg,
+		Format:     tar.FormatPAX,
+		PAXRecords: map[string]string{"comment": "pax-2"},
+	})
+	_, _ = tw.Write([]byte("2"))
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "escape")); !os.IsNotExist(err) {
-		t.Fatalf("expected unverified symlink a/b/escape to be cleaned up on early failure, got err=%v", err)
+	err := ExtractTar(bytes.NewReader(buf.Bytes()), t.TempDir(), Options{MaxEntries: 2})
+	if err == nil || !strings.Contains(err.Error(), "maximum entry count") {
+		t.Fatalf("expected PAX metadata headers + regular entry to exceed MaxEntries=2, got: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(abortedDst, "a", "b", "link")); !os.IsNotExist(err) {
-		t.Fatalf("expected unverified symlink a/b/link to be cleaned up on early failure, got err=%v", err)
+	// With MaxEntries=4 (2 PAX headers + 2 regular headers), extraction succeeds.
+	if err := ExtractTar(bytes.NewReader(buf.Bytes()), t.TempDir(), Options{MaxEntries: 4}); err != nil {
+		t.Fatalf("expected PAX tar with 4 physical headers to succeed under MaxEntries=4: %v", err)
+	}
+}
+
+func TestExtractZipCentralDirPreCheckRejectsHugeDeclaredCount(t *testing.T) {
+	// Build a minimal synthetic ZIP EOCD declaring 50000 entries (no real entries),
+	// verifying checkZipCentralDirBudget rejects before zip.NewReader allocates []*zip.File.
+	var eocd [22]byte
+	binary.LittleEndian.PutUint32(eocd[0:4], zipEOCDSig)
+	binary.LittleEndian.PutUint16(eocd[8:10], 50000)
+	binary.LittleEndian.PutUint16(eocd[10:12], 50000)
+	binary.LittleEndian.PutUint32(eocd[12:16], 100)
+	p := filepath.Join(t.TempDir(), "fake-huge.zip")
+	if err := os.WriteFile(p, eocd[:], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := ExtractZip(p, t.TempDir(), Options{MaxEntries: 100})
+	if err == nil || !strings.Contains(err.Error(), "maximum entry count") {
+		t.Fatalf("expected EOCD pre-check to reject declared 50000 entries, got: %v", err)
+	}
+}
+
+func TestExtractRegularOverwritePreservesExternalHardlink(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "shared.txt")
+	if err := os.WriteFile(outsideFile, []byte("original-outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	destDir := t.TempDir()
+	insideHardlink := filepath.Join(destDir, "target.txt")
+	if err := os.Link(outsideFile, insideHardlink); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	tarBytes := buildTestTarBytes(t, func(tw *tar.Writer) {
+		body := []byte("overwritten-inside")
+		_ = tw.WriteHeader(&tar.Header{Name: "target.txt", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(body)
+	})
+	if err := ExtractTar(bytes.NewReader(tarBytes), destDir, Options{}); err != nil {
+		t.Fatalf("ExtractTar overwrite failed: %v", err)
+	}
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil || string(gotOutside) != "original-outside" {
+		t.Fatalf("external hardlink was mutated: (%q, %v), want original-outside", string(gotOutside), err)
+	}
+	gotInside, err := os.ReadFile(insideHardlink)
+	if err != nil || string(gotInside) != "overwritten-inside" {
+		t.Fatalf("inside target = (%q, %v), want overwritten-inside", string(gotInside), err)
+	}
+}
+
+func TestValidateSymlinkRejectsWindowsDirectoryJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows directory junction test")
+	}
+	outsideDir := t.TempDir()
+	rootDir := t.TempDir()
+	juncPath := filepath.Join(rootDir, "junc")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", juncPath, outsideDir).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, string(out))
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, _, err := validateRelativeSymlink(root, "sub/link", "../junc", nil); err == nil {
+		t.Fatal("expected validateRelativeSymlink to reject target ending at Windows directory junction")
+	}
+	if err := VerifyContainedSymlinks(rootDir); err == nil {
+		t.Fatal("expected VerifyContainedSymlinks to reject directory junction inside root")
 	}
 }

@@ -114,37 +114,62 @@ func isOpeningPunctU16(u uint16) bool {
 	return false
 }
 
+func isHighSurrogate(u uint16) bool {
+	return u >= 0xD800 && u <= 0xDBFF
+}
+
+func avoidSurrogateSplit(u16 []uint16, cut int) int {
+	if cut > 0 && cut < len(u16) && isHighSurrogate(u16[cut-1]) {
+		if cut > 1 {
+			return cut - 1
+		}
+		if cut+1 <= len(u16) {
+			return cut + 1
+		}
+	}
+	return cut
+}
+
 // wrapUTF16 splits text into visual lines using fitFn (returning how many
-// UTF-16 code units fit inside maxW) while respecting surrogate pairs, Latin
-// word boundaries, and CJK punctuation rules.
+// UTF-16 code units fit inside maxW) while respecting MaxLines across all
+// paragraphs, surrogate pairs, Latin word boundaries, and CJK punctuation rules.
 func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint16, maxW int32) int) []string {
 	if text == "" || maxW <= 0 || fitFn == nil {
 		return nil
 	}
-	var out []string
-	for _, para := range strings.Split(text, "\n") {
-		u16 := utf16.Encode([]rune(strings.TrimSpace(para)))
-		if len(u16) == 0 {
-			continue
+	var paras []string
+	for _, raw := range strings.Split(text, "\n") {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			paras = append(paras, trimmed)
 		}
+	}
+	var out []string
+	for pIdx, para := range paras {
+		u16 := utf16.Encode([]rune(para))
+		hasMoreParas := pIdx+1 < len(paras)
 		for len(u16) > 0 {
 			fit := fitFn(u16, maxW)
 			if fit >= len(u16) {
-				out = append(out, string(utf16.Decode(u16)))
+				line := string(utf16.Decode(u16))
+				if opts.MaxLines > 0 && len(out)+1 >= opts.MaxLines {
+					if hasMoreParas {
+						if opts.KeepRemainderOnLastLine {
+							line = line + " " + strings.Join(paras[pIdx+1:], " ")
+						} else if opts.Ellipsis != "" {
+							line = strings.TrimRight(line, " ") + opts.Ellipsis
+						}
+					}
+					out = append(out, line)
+					return out
+				}
+				out = append(out, line)
 				break
 			}
 			cut := fit
 			if cut <= 0 {
 				cut = 1
 			}
-			// Never split a UTF-16 surrogate pair.
-			if cut < len(u16) && u16[cut-1] >= 0xD800 && u16[cut-1] <= 0xDBFF {
-				if cut > 1 {
-					cut--
-				} else {
-					cut++
-				}
-			}
+			cut = avoidSurrogateSplit(u16, cut)
 			if cut < len(u16) && u16[cut] != ' ' {
 				if (isASCIIWordU16(u16[cut-1]) && isASCIIWordU16(u16[cut])) ||
 					(isClosingPunctU16(u16[cut]) && isASCIIWordU16(u16[cut-1])) {
@@ -154,7 +179,7 @@ func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint1
 							cut = i
 							break
 						}
-						if c == '/' || c == '\\' || c == '-' || c == '·' || c == '›' || c > 0x7f {
+						if c == '/' || c == '\\' || c == '-' || c == '·' || c == '›' || (c > 0x7f && !isHighSurrogate(c)) {
 							cut = i + 1
 							break
 						}
@@ -165,8 +190,14 @@ func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint1
 					cut--
 				}
 			}
+			// Re-verify surrogate pair integrity after punctuation/word boundary adjustments.
+			cut = avoidSurrogateSplit(u16, cut)
 			if opts.MaxLines > 0 && opts.KeepRemainderOnLastLine && len(out)+1 >= opts.MaxLines {
-				out = append(out, string(utf16.Decode(u16)))
+				rem := string(utf16.Decode(u16))
+				if hasMoreParas {
+					rem = rem + " " + strings.Join(paras[pIdx+1:], " ")
+				}
+				out = append(out, rem)
 				return out
 			}
 			line := strings.TrimRight(string(utf16.Decode(u16[:cut])), " ")
@@ -175,7 +206,7 @@ func wrapUTF16(text string, maxW int32, opts WrapOptions, fitFn func(u16 []uint1
 			for len(u16) > 0 && u16[0] == ' ' {
 				u16 = u16[1:]
 			}
-			if opts.MaxLines > 0 && len(out) >= opts.MaxLines && len(u16) > 0 {
+			if opts.MaxLines > 0 && len(out) >= opts.MaxLines && (len(u16) > 0 || hasMoreParas) {
 				if opts.Ellipsis != "" {
 					out[len(out)-1] = strings.TrimRight(out[len(out)-1], " ") + opts.Ellipsis
 				}
